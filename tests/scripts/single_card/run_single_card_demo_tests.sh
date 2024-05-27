@@ -31,6 +31,8 @@ run_common_func_tests() {
   # ConvNet Mnist
   pytest --disable-warnings models/demos/convnet_mnist/demo/demo.py --timeout 600; fail+=$?
 
+  #RoBERTa
+  pytest --disable-warnings models/demos/roberta/demo/demo.py --timeout 600; fail+=$?
   return $fail
 }
 
