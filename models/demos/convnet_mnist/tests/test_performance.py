@@ -128,7 +128,7 @@ def test_perf_device_bare_metal_convnet_mnist(batch_size, expected_perf):
     expected_perf_cols = {inference_time_key: expected_perf}
 
     post_processed_results = run_device_perf(command, subdir, num_iterations, cols, batch_size)
-    expected_results = check_device_perf(post_processed_results, margin, expected_perf_cols)
+    expected_results = check_device_perf(post_processed_results, margin, expected_perf_cols, assert_on_fail=True)
     prep_device_perf_report(
         model_name=f"ttnn_functional_convnet_mnist{batch_size}",
         batch_size=batch_size,

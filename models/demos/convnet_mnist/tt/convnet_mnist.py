@@ -4,7 +4,6 @@
 
 import torch
 import ttnn
-import torch.nn.functional as F
 from torch import nn
 
 
@@ -14,14 +13,12 @@ def convnet_mnist(
     device,
 ):
     batch_size = input_tensor.shape[0]
-    torch_maxpool = True
 
     conv_config = ttnn.Conv2dConfig(
         dtype=ttnn.bfloat16,
         weights_dtype=ttnn.bfloat16,
         math_fidelity=ttnn.MathFidelity.LoFi,
         activation="",
-        shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         math_approx_mode_enabled=True,
         fp32_dest_acc_enabled=False,
         packer_l1_accum_enabled=False,
@@ -30,6 +27,7 @@ def convnet_mnist(
         reshard_if_not_optimal=True,
         deallocate_activation=True,
         reallocate_halo_output=True,
+        shard_layout=(ttnn.TensorMemoryLayout.HEIGHT_SHARDED if True else ttnn.TensorMemoryLayout.BLOCK_SHARDED),
     )
 
     x = ttnn.to_layout(input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -53,28 +51,19 @@ def convnet_mnist(
     )
     x = ttnn.relu(x)
 
-    if torch_maxpool:  # Can be removed once issue #12642 is resolved
-        x = ttnn.to_torch(x)
-        x = torch.reshape(x, (batch_size, 30, 30, 32))
-        x = torch.permute(x, (0, 3, 1, 2))
-        x = F.max_pool2d(x, 2)
-        x = torch.permute(x, (0, 2, 3, 1))
-        x = ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
-
-    else:
-        x = ttnn.sharded_to_interleaved(x, ttnn.L1_MEMORY_CONFIG)
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        x = ttnn.max_pool2d(
-            input_tensor=x,
-            batch_size=batch_size,
-            input_h=30,
-            input_w=30,
-            channels=32,
-            kernel_size=[2, 2],
-            stride=[1, 1],
-            padding=[0, 0],
-            dilation=[1, 1],
-        )
+    x = ttnn.sharded_to_interleaved(x, ttnn.L1_MEMORY_CONFIG)
+    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
+    x = ttnn.max_pool2d(
+        input_tensor=x,
+        batch_size=batch_size,
+        input_h=30,
+        input_w=30,
+        channels=32,
+        kernel_size=[2, 2],
+        stride=[2, 2],
+        padding=[0, 0],
+        dilation=[1, 1],
+    )
 
     [x, out_height, out_width, weights_device, bias_device] = ttnn.conv2d(
         input_tensor=x,
@@ -94,32 +83,26 @@ def convnet_mnist(
         debug=False,
         groups=1,
     )
-
     x = ttnn.relu(x)
 
-    if torch_maxpool:  # Can be removed once issue #12642 is resolved
-        x = ttnn.to_torch(x)
-        x = torch.reshape(x, (batch_size, 13, 13, 64))
-        x = torch.permute(x, (0, 3, 1, 2))
-        x = F.max_pool2d(x, 2)
-        x = ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    x = ttnn.max_pool2d(
+        input_tensor=x,
+        batch_size=batch_size,
+        input_h=out_height,
+        input_w=out_width,
+        channels=x.shape[-1],
+        kernel_size=[2, 2],
+        stride=[2, 2],
+        padding=[0, 0],
+        dilation=[1, 1],
+    )
 
-    else:
-        x = ttnn.sharded_to_interleaved(x, ttnn.DRAM_MEMORY_CONFIG)
-        x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT)
-        x = ttnn.max_pool2d(
-            input_tensor=x,
-            batch_size=batch_size,
-            input_h=out_height,
-            input_w=out_width,
-            channels=x.shape[-1],
-            kernel_size=[2, 2],
-            stride=[1, 1],
-            padding=[0, 0],
-            dilation=[1, 1],
-        )
-    x = ttnn.from_device(x)
-    x = ttnn.reshape(x, (x.shape[0], -1))
+    x = ttnn.sharded_to_interleaved(x, ttnn.L1_MEMORY_CONFIG)
+
+    x = ttnn.reshape(x, (batch_size, 6, 6, 64))
+    x = ttnn.permute(x, (0, 3, 1, 2))
+
+    x = ttnn.reshape(x, (batch_size, -1))
 
     x = ttnn.to_device(x, device)
     x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
@@ -127,8 +110,7 @@ def convnet_mnist(
 
     x = ttnn.linear(x, parameters.fc2.weight, bias=parameters.fc2.bias)
 
-    output = torch.softmax(ttnn.to_torch(x), dim=-1)
-    output = ttnn.from_torch(output, device=device, dtype=ttnn.bfloat16)
+    output = ttnn.softmax(x, dim=-1, numeric_stable=True)
     return output
 
 
