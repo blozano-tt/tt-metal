@@ -324,28 +324,28 @@ def get_ops(timeseries):
             if len(ts) == 5:
                 timerID, tsValue, statData, risc, core = ts
                 if core in coresOp:
-                    if (
-                        risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["zone_phase"] == "begin"
-                    ) or (risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["zone_phase"] == "begin"):
+                    if (risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["type"] == "begin") or (
+                        risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["type"] == "begin"
+                    ):
                         for opDuration in coresOp.values():
                             assert len(opDuration) == 2, "Unexpected FW start"
 
                         ops.append({"timeseries": []})
                         coresOp = {}
-                    elif (
-                        risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["zone_phase"] == "end"
-                    ) or (risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["zone_phase"] == "end"):
+                    elif (risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["type"] == "end") or (
+                        risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["type"] == "end"
+                    ):
                         assert len(coresOp[core]) == 1, "Unexpected FW end"
                         coresOp[core] = (coresOp[core][0], timerID)
                 else:
-                    if (
-                        risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["zone_phase"] == "begin"
-                    ) or (risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["zone_phase"] == "begin"):
+                    if (risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["type"] == "begin") or (
+                        risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["type"] == "begin"
+                    ):
                         coresOp[core] = (timerID,)
             if len(ts) == 4:
                 timerID, tsValue, statData, risc = ts
-                if (risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["zone_phase"] == "begin") or (
-                    risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["zone_phase"] == "begin"
+                if (risc == "BRISC" and timerID["zone_name"] == "BRISC-FW" and timerID["type"] == "begin") or (
+                    risc == "ERISC" and timerID["zone_name"] == "ERISC-FW" and timerID["type"] == "begin"
                 ):
                     ops.append({"timeseries": []})
             ops[-1]["timeseries"].append(ts)
@@ -584,7 +584,7 @@ def timeseries_events(riscData, name, analysis):
             riscData["events"][name] = []
 
         for index, (timerID, timestamp, statData, risc, *_) in enumerate(riscData["timeseries"]):
-            if timerID["type"] == "TS_EVENT" and (
+            if (timerID["type"] == "TS_EVENT" or timerID["type"] == "TS_DATA") and (
                 risc == analysis["marker"]["risc"] or analysis["marker"]["risc"] == "ANY"
             ):
                 riscData["events"][name].append((timerID, timestamp, statData, risc, *_))
