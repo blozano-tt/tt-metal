@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "compute_kernel_api/eltwise_binary.h"
 #include "compute_kernel_api/matmul.h"
 #include "compute_kernel_api/pack_untilize.h"
 #include "compute_kernel_api/tile_move_copy.h"
@@ -94,6 +95,10 @@ void MAIN {
     // Runtime args
     uint32_t rt_args_idx = 0;
     uint32_t ring_idx = get_arg_val<uint32_t>(rt_args_idx++);
+    bool master_reducer = (bool)get_arg_val<uint32_t>(rt_args_idx++);
+
+    uint32_t is_master_reducer = master_reducer ? 1 : 0;
+    UNPACK(DPRINT << "[compure]: is_master_reducer: " << is_master_reducer << ENDL());
 
     constexpr uint32_t in0_block_w = get_compile_time_arg_val(0);        // inner block size in tiles
     constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(1);  // outer row block size (in inner row blocks)
@@ -112,6 +117,7 @@ void MAIN {
     constexpr uint32_t batch = get_compile_time_arg_val(11);                   // batch dim
     constexpr uint32_t out_block_num_tiles = get_compile_time_arg_val(12);     // number of tiles in out_block
     constexpr bool untilize_out = get_compile_time_arg_val(13);                // untilize output
+    constexpr uint32_t num_reducer_partials = get_compile_time_arg_val(14);
 
     constexpr uint32_t out_block_w = out_subblock_w * in1_num_subblocks;
 
@@ -120,6 +126,7 @@ void MAIN {
     constexpr uint32_t in2_cb_id = tt::CB::c_in2;
     constexpr uint32_t out_cb_id = tt::CB::c_out0;
     constexpr uint32_t mm_partials_cb_id = tt::CB::c_intermed0;
+    constexpr uint32_t reducer_cb_id = tt::CB::c_intermed1;
 
     constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? mm_partials_cb_id : out_cb_id;
 
@@ -127,7 +134,7 @@ void MAIN {
     constexpr uint32_t bias_cb_id = tt::CB::c_in3;
     constexpr uint32_t mm_out_cb_id = mm_partials_cb_id;
 #else
-    constexpr uint32_t mm_out_cb_id = untilize_mode_out_cb_id;
+    const uint32_t mm_out_cb_id = reducer_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
 #endif
 
 #ifdef SFPU_OP_INIT_ACTIVATION
@@ -250,6 +257,8 @@ void MAIN {
 
                         tile_regs_release();
                         cb_push_back(mm_out_cb_id, out_subblock_num_tiles);
+                        UNPACK(DPRINT << "[compute]: pushed back: " << out_subblock_num_tiles << " tiles on " << mm_out_cb_id << ENDL());
+
 
                     } else if (spill) {
                         tile_regs_commit();
@@ -312,6 +321,44 @@ void MAIN {
         }
         cb_pop_front(in1_cb_id, in1_block_num_tiles * num_blocks);
 
+        UNPACK(DPRINT << "[compute]: batch: " << b << " done" << ENDL());
+
+        if (master_reducer) {
+            /*
+            1. wait front on the reducer cb for output_size * reducer_factor
+            2. Perform reduction
+            3. push back to output cb
+
+            Assumptions:
+                - out_block_num_tiles fits fully in dst
+                - num_reducer_partials is a multiple of 2
+            */
+
+            binary_op_init_common(reducer_cb_id, reducer_cb_id); // General Init for all binary ops
+
+            cb_wait_front(reducer_cb_id, out_block_num_tiles * num_reducer_partials);
+            cb_reserve_back(out_cb_id, out_block_num_tiles);
+
+            add_tiles_init(reducer_cb_id, reducer_cb_id, true);
+            acquire_dst();
+            for (uint32_t t = 0; t < out_block_num_tiles; t++) {
+                for (uint32_t p = 0; p < num_reducer_partials; p+=2) {
+                    add_tiles(
+                        reducer_cb_id,
+                        reducer_cb_id,
+                        (out_block_num_tiles * p) + t,
+                        (out_block_num_tiles * (p + 1)) + t,
+                        t
+                    );
+
+                }
+                pack_tile(t, out_cb_id, t);
+            }
+            release_dst();
+            cb_push_back(out_cb_id, out_block_num_tiles);
+        } else {
+            return;
+        }
 
 #ifdef FUSE_BIAS
 #ifdef PACK_RELU

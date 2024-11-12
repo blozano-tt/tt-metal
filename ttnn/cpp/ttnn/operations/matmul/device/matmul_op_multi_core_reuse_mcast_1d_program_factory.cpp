@@ -1633,6 +1633,9 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     bool untilize_out
 ) {
 
+
+    uint32_t num_reducer_partials = 2;
+
     uint32_t num_blocks = K / in0_block_w;
     // Only enable packer l1 accumulation when there are spills, otherwise
     // unnecessary overhead for reconfigs are added
@@ -1676,6 +1679,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     /* semaphores */
     auto in0_signal_semaphore_id = tt_metal::CreateSemaphore(program, all_cores, INVALID);
+    auto reducer_signal_semaphore_id = tt_metal::CreateSemaphore(program, all_cores, INVALID);
 
     uint32_t in0_num_subblocks = (per_core_M / out_subblock_h);
     uint32_t in0_block_num_tiles = out_subblock_h * in0_block_w * in0_num_subblocks;
@@ -1693,6 +1697,10 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         (std::uint32_t) per_core_N, // in1_shard_width_in_tiles
         (std::uint32_t) in1_shard_height_in_tiles,
         (std::uint32_t) B,  // batch
+
+        (std::uint32_t) num_reducer_partials, // num_reducers
+        (std::uint32_t) out_block_tiles, // out_block_num_tiles
+        (std::uint32_t) reducer_signal_semaphore_id,
     };
 
 
@@ -1720,7 +1728,9 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         B,                       // batch
         out_block_tiles,         // out_block_num_tiles
 
-        untilize_out  // untilize_out
+        untilize_out,  // untilize_out
+
+        num_reducer_partials,  // num_reducer_partials
     };
 
     /* Kernel defines */
@@ -1838,11 +1848,27 @@ operation::ProgramWithCallbacks create_program_gather_in0(
                                .set_tile_dims(interm0_cb_index, output_tile)
                                .set_globally_allocated_address(*out_buffer);
     }
+    /* TODO: Update output cores to only be on the cores that will have the final reduction. */
     auto cb_output = tt_metal::CreateCircularBuffer(program, all_cores, output_cb_config);
+
+    uint32_t reducer_cb_index = 25; // intermed 1
+    tt_metal::CircularBufferConfig reducer_cb_config =
+        tt_metal::CircularBufferConfig(out_CB_size * num_reducer_partials, {{reducer_cb_index, output_data_format}})
+            .set_page_size(reducer_cb_index, output_single_tile_size)
+            .set_tile_dims(reducer_cb_index, output_tile);
+    auto cb_reducer = tt_metal::CreateCircularBuffer(program, all_cores, reducer_cb_config);
 
     /* Runtime args */
     const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
     for (uint32_t i = 0; i < num_cores; ++i) {
+        bool master_reducer = false;
+        uint32_t num_master_reducers = num_cores / num_reducer_partials;
+
+        if (i < num_master_reducers) {
+            master_reducer = true;
+            std::cout << "I am your master." << std::endl;
+        }
+
         const auto& core = cores[i];
         const auto& core_noc = device->worker_core_from_logical_core(core);
 
@@ -1864,9 +1890,35 @@ operation::ProgramWithCallbacks create_program_gather_in0(
             core,
             mm_in0_args);
 
+        /* in1 */
+        uint32_t reducer_idx = i / num_master_reducers;
+        std::cout << "master_reducer: " << (std::uint32_t) master_reducer << std::endl;
+        std::vector<uint32_t> mm_in1_args = {
+            noc,  // noc
+            (std::uint32_t) master_reducer,  // master_reducer
+            reducer_idx,  // reducer_idx
+        };
+
+        if (master_reducer) {
+            mm_in1_args.push_back(0); // Placeholder for master reducer coords
+            mm_in1_args.push_back(0); // Placeholder for master reducer coords
+        } else {
+            const auto& master_reducer_core = cores[i % num_master_reducers];
+            const auto& master_reducer_core_noc = device->worker_core_from_logical_core(master_reducer_core);
+
+            mm_in1_args.push_back(master_reducer_core_noc.x);
+            mm_in1_args.push_back(master_reducer_core_noc.y);
+        }
+        tt_metal::SetRuntimeArgs(
+            program,
+            mm_kernel_in1_sender_writer_id,
+            core,
+            mm_in1_args);
+
         /* compute */
         std::vector<uint32_t> mm_kernel_compute_args = {
             i,  // ring_idx
+            (std::uint32_t) master_reducer,  // master_reducer
         };
 
         tt_metal::SetRuntimeArgs(program, mm_kernel, core, mm_kernel_compute_args);
