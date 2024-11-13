@@ -1077,13 +1077,26 @@ void Matmul::validate(
 
                 // Gather in0 specific validation
                 if (program_config.gather_in0) {
+                    TT_FATAL(program_config.num_reducer_partials > 0, "Number of reducer partials must be greater than 0 when using gather_in0.");
+
                     TT_FATAL(input_tensor_a.memory_config().memory_layout == TensorMemoryLayout::WIDTH_SHARDED, "Input tensor A must be width sharded when using gather_in0.");
-                    TT_FATAL(input_tensor_b.memory_config().memory_layout == TensorMemoryLayout::WIDTH_SHARDED, "Input tensor B must be width sharded when using gather_in0.");
+                    TT_FATAL(
+                        input_tensor_b.memory_config().memory_layout == TensorMemoryLayout::WIDTH_SHARDED ||
+                        input_tensor_b.memory_config().memory_layout == TensorMemoryLayout::BLOCK_SHARDED,
+                        "Input tensor B must be width sharded when using gather_in0."
+                    );
                     TT_FATAL(input_tensor_a.shard_spec().value().grid == input_tensor_b.shard_spec().value().grid, "Input tensor A and B must be sharded on the same cores when using gather_in0.");
 
                     TT_FATAL(this->output_mem_config.is_sharded(), "Output tensor must be sharded when using gather_in0.");
                     TT_FATAL(this->output_mem_config.shard_spec.has_value(), "Output shard spec must be provided when using gather_in0.");
-                    TT_FATAL(input_tensor_a.shard_spec().value().grid == this->output_mem_config.shard_spec.value().grid, "Output tensor must be sharded on the same cores as the input when using gather_in0.");
+                    if (program_config.num_reducer_partials == 1) {
+                        TT_FATAL(input_tensor_a.shard_spec().value().grid == this->output_mem_config.shard_spec.value().grid, "Output tensor must be sharded on the same cores as the input when using gather_in0.");
+                    } else {
+                        TT_FATAL(
+                            this->output_mem_config.shard_spec.value().grid.num_cores() == input_tensor_a.shard_spec().value().grid.num_cores() / program_config.num_reducer_partials,
+                            "Output tensor must be sharded on the same number of cores as the input num cores divided by the number of reducer partials when using gather_in0."
+                        );
+                    }
 
                     TT_FATAL(!optional_bias.has_value(), "Bias is not supported when using gather_in0.");
                 }
@@ -1596,6 +1609,7 @@ operation::ProgramWithCallbacks Matmul::create_program(
                     program_config.fused_activation,
                     program_config.mcast_in0,
                     program_config.gather_in0,
+                    program_config.num_reducer_partials,
                     this->untilize_out);
             } else if constexpr (std::is_same_v<
                                      ProgramConfigType,

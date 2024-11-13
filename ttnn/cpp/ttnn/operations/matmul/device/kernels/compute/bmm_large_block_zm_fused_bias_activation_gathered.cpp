@@ -134,7 +134,7 @@ void MAIN {
     constexpr uint32_t bias_cb_id = tt::CB::c_in3;
     constexpr uint32_t mm_out_cb_id = mm_partials_cb_id;
 #else
-    const uint32_t mm_out_cb_id = reducer_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
+    const uint32_t mm_out_cb_id = master_reducer && num_reducer_partials > 1 ? reducer_cb_id : out_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
 #endif
 
 #ifdef SFPU_OP_INIT_ACTIVATION
@@ -257,7 +257,6 @@ void MAIN {
 
                         tile_regs_release();
                         cb_push_back(mm_out_cb_id, out_subblock_num_tiles);
-                        UNPACK(DPRINT << "[compute]: pushed back: " << out_subblock_num_tiles << " tiles on " << mm_out_cb_id << ENDL());
 
 
                     } else if (spill) {
@@ -321,9 +320,7 @@ void MAIN {
         }
         cb_pop_front(in1_cb_id, in1_block_num_tiles * num_blocks);
 
-        UNPACK(DPRINT << "[compute]: batch: " << b << " done" << ENDL());
-
-        if (master_reducer) {
+        if (master_reducer && num_reducer_partials > 1) {
             /*
             1. wait front on the reducer cb for output_size * reducer_factor
             2. Perform reduction
@@ -331,7 +328,6 @@ void MAIN {
 
             Assumptions:
                 - out_block_num_tiles fits fully in dst
-                - num_reducer_partials is a multiple of 2
             */
 
             binary_op_init_common(reducer_cb_id, reducer_cb_id); // General Init for all binary ops
@@ -339,17 +335,27 @@ void MAIN {
             cb_wait_front(reducer_cb_id, out_block_num_tiles * num_reducer_partials);
             cb_reserve_back(out_cb_id, out_block_num_tiles);
 
-            add_tiles_init(reducer_cb_id, reducer_cb_id, true);
+            bool acc_to_dst = true;
+            add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
             acquire_dst();
             for (uint32_t t = 0; t < out_block_num_tiles; t++) {
-                for (uint32_t p = 0; p < num_reducer_partials; p+=2) {
-                    add_tiles(
-                        reducer_cb_id,
-                        reducer_cb_id,
-                        (out_block_num_tiles * p) + t,
-                        (out_block_num_tiles * (p + 1)) + t,
-                        t
-                    );
+                for (uint32_t p = 0; p < num_reducer_partials; p++) {
+
+                    // If number of partials isn't even, then load the first partial to dst to accum
+                    if (p == 0 && (num_reducer_partials % 2 != 0)) {
+                        copy_tile_to_dst_init_short();
+                        copy_tile(reducer_cb_id, (out_block_num_tiles * p) + t, t);
+                        add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
+                    } else {
+                        add_tiles(
+                            reducer_cb_id,
+                            reducer_cb_id,
+                            (out_block_num_tiles * p) + t,
+                            (out_block_num_tiles * (p + 1)) + t,
+                            t
+                        );
+                        p++; // Skip the next partial, as it was already added
+                    }
 
                 }
                 pack_tile(t, out_cb_id, t);

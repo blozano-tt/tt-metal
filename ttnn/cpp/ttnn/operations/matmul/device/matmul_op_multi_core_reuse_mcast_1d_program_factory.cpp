@@ -1618,6 +1618,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     uint32_t per_core_M,
     uint32_t per_core_N,
     std::optional<UnaryWithParam> fused_activation,
+    uint32_t num_reducer_partials,
     tt_metal::Buffer* in0_buffer,
     tt_metal::Buffer* in1_buffer,
     tt_metal::Buffer* out_buffer,
@@ -1634,9 +1635,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 ) {
 
 
-    uint32_t num_reducer_partials = 2;
-
-    uint32_t num_blocks = K / in0_block_w;
+    uint32_t num_blocks = K / in0_block_w / num_reducer_partials;
     // Only enable packer l1 accumulation when there are spills, otherwise
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
@@ -1655,6 +1654,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     constexpr bool row_major = true;
     CoreRangeSet all_cores = a.shard_spec().value().grid;
     const uint32_t num_cores = all_cores.num_cores();
+    const uint32_t ring_size = num_cores / num_reducer_partials;
 
     /* in0 */
     uint32_t in0_shard_width_in_tiles = in0_buffer->shard_spec().shape()[1] / in0_tile.get_tile_shape()[1];
@@ -1668,7 +1668,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     /* in2 */
     uint32_t in2_single_tile_size = in0_single_tile_size;
-    uint32_t in2_CB_tiles = (num_cores - 1) * in0_CB_tiles;  // All shards except local
+    uint32_t in2_CB_tiles = (ring_size - 1) * in0_CB_tiles;  // All shards except local
     uint32_t in2_CB_size = in2_CB_tiles * in2_single_tile_size;
 
     /* out */
@@ -1689,7 +1689,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         (std::uint32_t) in0_shard_width_in_tiles,
         (std::uint32_t) per_core_M, // in0_shard_height_in_tiles
         (std::uint32_t) B,  // batch
-        (std::uint32_t) num_cores, // ring_size
+        (std::uint32_t) ring_size, // ring_size
         (std::uint32_t) in0_signal_semaphore_id,
     };
 
@@ -1861,25 +1861,21 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     /* Runtime args */
     const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
     for (uint32_t i = 0; i < num_cores; ++i) {
-        bool master_reducer = false;
-        uint32_t num_master_reducers = num_cores / num_reducer_partials;
-
-        if (i < num_master_reducers) {
-            master_reducer = true;
-            std::cout << "I am your master." << std::endl;
-        }
+        bool master_reducer = i < ring_size;
+        uint32_t reducer_idx = i / ring_size;
+        uint32_t ring_idx = i % ring_size;
 
         const auto& core = cores[i];
         const auto& core_noc = device->worker_core_from_logical_core(core);
 
         /* in0 */
         uint32_t next_i = i == 0 ? num_cores - 1 : i - 1;
-        const auto& next_core = cores[next_i % num_cores];
+        const auto& next_core = cores[reducer_idx * ring_size + next_i % ring_size];
         const auto& next_core_noc = device->worker_core_from_logical_core(next_core);
         uint32_t noc = get_preferred_noc(core_noc.x, next_core_noc.x, device);
 
         std::vector<uint32_t> mm_in0_args = {
-            i, // ring_index
+            ring_idx, // ring_index
             next_core_noc.x, // next_core_noc_x
             next_core_noc.y, // next_core_noc_y
             noc,
@@ -1891,8 +1887,6 @@ operation::ProgramWithCallbacks create_program_gather_in0(
             mm_in0_args);
 
         /* in1 */
-        uint32_t reducer_idx = i / num_master_reducers;
-        std::cout << "master_reducer: " << (std::uint32_t) master_reducer << std::endl;
         std::vector<uint32_t> mm_in1_args = {
             noc,  // noc
             (std::uint32_t) master_reducer,  // master_reducer
@@ -1903,7 +1897,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
             mm_in1_args.push_back(0); // Placeholder for master reducer coords
             mm_in1_args.push_back(0); // Placeholder for master reducer coords
         } else {
-            const auto& master_reducer_core = cores[i % num_master_reducers];
+            const auto& master_reducer_core = cores[ring_idx];
             const auto& master_reducer_core_noc = device->worker_core_from_logical_core(master_reducer_core);
 
             mm_in1_args.push_back(master_reducer_core_noc.x);
@@ -1917,7 +1911,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
         /* compute */
         std::vector<uint32_t> mm_kernel_compute_args = {
-            i,  // ring_idx
+            ring_idx,  // ring_idx
             (std::uint32_t) master_reducer,  // master_reducer
         };
 
@@ -1991,6 +1985,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
     std::optional<UnaryWithParam> fused_activation,
     bool mcast_in0,
     bool gather_in0,
+    uint32_t num_reducer_partials,
     bool untilize_out,
     std::optional<ttnn::experimental::ccl::MatmulFusedOpSignaler> &fused_op_signaler) {
     const auto &ashape = a.get_legacy_shape(), bshape = b.get_legacy_shape();
@@ -2073,17 +2068,17 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
     // TODO: Max used grid can actually exceed mcast receiver grid if in0 is sharded
     // TODO: Move these validates to op validate and properly check for this
     TT_FATAL(
-        num_blocks_total <= num_cores_x * num_cores_y,
+        num_blocks_total <= num_cores_x * num_cores_y / num_reducer_partials,
         "Number of blocks exceeds number of cores: {} blocks > {} cores",
         num_blocks_total,
-        num_cores_x * num_cores_y);
+        num_cores_x * num_cores_y / num_reducer_partials);
 
     if (gather_in0) {
         TT_FATAL(
-            num_blocks_total == num_cores_x * num_cores_y,
+            num_blocks_total == num_cores_x * num_cores_y / num_reducer_partials,
             "Number of blocks must equal number of cores for gather_in0 mode: {} blocks != {} cores",
             num_blocks_total,
-            num_cores_x * num_cores_y
+            num_cores_x * num_cores_y / num_reducer_partials
         );
     }
 
@@ -2118,6 +2113,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
             per_core_M,
             per_core_N,
             fused_activation,
+            num_reducer_partials,
             in0_buffer,
             in1_buffer,
             out_buffer,
@@ -2226,6 +2222,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized(
     std::optional<UnaryWithParam> fused_activation,
     bool mcast_in0,
     bool gather_in0,
+    uint32_t num_reducer_partials,
     bool untilize_out) {
 
     tt_metal::Program program{}; /* Create a program */
@@ -2249,6 +2246,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized(
         fused_activation,
         mcast_in0,
         gather_in0,
+        num_reducer_partials,
         untilize_out,
         empty_fused_op_signaler);
 }
@@ -2285,6 +2283,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_helpe
         config.fused_activation,
         config.mcast_in0,
         config.gather_in0,
+        config.num_reducer_partials,
         untilize_out,
         fused_op_signaler);
 }

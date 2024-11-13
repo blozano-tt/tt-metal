@@ -23,7 +23,7 @@ random.seed(10)
 @pytest.mark.skipif(is_grayskull(), reason="GS does not support fp32")
 @pytest.mark.parametrize("has_bias", [False], ids=["no_bias"])
 @pytest.mark.parametrize(
-    "B, M, K, N, in0_dtype, in1_dtype, fidelity, packer_l1_acc, fp32_acc_mode, grid",
+    "B, M, K, N, in0_dtype, in1_dtype, fidelity, packer_l1_acc, fp32_acc_mode, grid, num_reducer_partials",
     [
         # # 32, 2304, 3840
         # (1, 32, 2304, 3840, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3)),
@@ -47,8 +47,25 @@ random.seed(10)
         # (1, 32, 64, 64, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi4, True, True, (2, 1)),
         # # 32, 64, 64
         # (11, 32, 64, 64, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi4, True, True, (2, 1)),
-        # (1, 32, 2304 // 6, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1)),
-        (1, 32, 128, 128, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (2, 1)),
+        # (1, 32, 128, 128, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 2),
+        # 6 partials on 24 cores
+        (1, 32, 2304 // 6, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 1),
+        (1, 32, 2304, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 6),
+        # 3 partials on 24 cores
+        (
+            1,
+            32,
+            2304 // 3,
+            (3584 + 512) // 4,
+            ttnn.bfloat16,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            True,
+            True,
+            (8, 1),
+            1,
+        ),
+        (1, 32, 2304, (3584 + 512) // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3),
     ],
 )
 @pytest.mark.parametrize(
@@ -76,6 +93,7 @@ def test_multi_core_matmul_1d_wh(
     N,
     activation,
     grid,
+    num_reducer_partials,
     use_arbitrary_cores,
     function_level_defaults,
 ):
@@ -90,14 +108,14 @@ def test_multi_core_matmul_1d_wh(
     in0_block_h = M // ttnn.TILE_SIZE
     in0_block_w = K // num_cores // ttnn.TILE_SIZE
     out_block_h = M // ttnn.TILE_SIZE
-    out_block_w = N // num_cores // ttnn.TILE_SIZE
+    out_block_w = N // (num_cores // num_reducer_partials) // ttnn.TILE_SIZE
 
     num_blocks_y = (M // ttnn.TILE_SIZE - 1) // out_block_h + 1
     num_blocks_x = (N // ttnn.TILE_SIZE - 1) // out_block_w + 1
     num_blocks_total = num_blocks_y * num_blocks_x
 
-    if num_blocks_total != num_cores:
-        pytest.skip(f"num_blocks_total {num_blocks_total} != num_cores {num_cores}")
+    if num_blocks_total != (num_cores // num_reducer_partials):
+        pytest.skip(f"num_blocks_total {num_blocks_total} != num_cores {num_cores // num_reducer_partials}")
 
     out_subblock_h = 1
     MAX_TILES = 8
@@ -124,14 +142,23 @@ def test_multi_core_matmul_1d_wh(
                 for x, y in CORE_RANGE
             ]
         )
-    else:
-        core_range_set = ttnn.CoreRangeSet(
-            {
+
+        output_core_range_set = ttnn.CoreRangeSet(
+            [
                 ttnn.CoreRange(
-                    ttnn.CoreCoord(0, 0),
-                    ttnn.CoreCoord(grid[0] - 1, grid[1] - 1),
-                ),
-            }
+                    ttnn.CoreCoord(x, y),
+                    ttnn.CoreCoord(x, y),
+                )
+                for x, y in CORE_RANGE[: num_cores // num_reducer_partials]
+            ]
+        )
+
+    else:
+        compute_grid_size = device.compute_with_storage_grid_size()
+
+        core_range_set = ttnn.num_cores_to_corerangeset(num_cores, compute_grid_size, row_wise=True)
+        output_core_range_set = ttnn.num_cores_to_corerangeset(
+            num_cores // num_reducer_partials, compute_grid_size, row_wise=True
         )
 
     in0_sharded_mem_config = ttnn.MemoryConfig(
@@ -146,11 +173,11 @@ def test_multi_core_matmul_1d_wh(
     )
 
     in1_sharded_mem_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         ttnn.BufferType.L1,
         ttnn.ShardSpec(
             core_range_set,
-            [K, N // num_cores],
+            [K // num_reducer_partials, N // (num_cores // num_reducer_partials)],
             ttnn.ShardOrientation.ROW_MAJOR,
             False,
         ),
@@ -160,8 +187,8 @@ def test_multi_core_matmul_1d_wh(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
         ttnn.ShardSpec(
-            core_range_set,
-            [M, N // num_cores],
+            output_core_range_set,
+            [M, N // (num_cores // num_reducer_partials)],
             ttnn.ShardOrientation.ROW_MAJOR,
             False,
         ),
@@ -196,6 +223,7 @@ def test_multi_core_matmul_1d_wh(
         fused_activation=activation,
         mcast_in0=False,
         gather_in0=True,
+        num_reducer_partials=num_reducer_partials,
     )
 
     compute_kernel_config = ttnn.WormholeComputeKernelConfig(
@@ -219,9 +247,6 @@ def test_multi_core_matmul_1d_wh(
     if activation:
         pt_out = torch.nn.SiLU()(pt_out)
 
-    pt_out = torch.stack(torch.chunk(pt_out, num_cores, dim=-1))
-    pt_out = torch.sum(pt_out, dim=0)
-
-    passing, output = comp_pcc(pt_out, tt_out[:, :, :, : N // num_cores])
+    passing, output = comp_pcc(pt_out, tt_out, 0.95)
     logger.info(output)
     assert passing
