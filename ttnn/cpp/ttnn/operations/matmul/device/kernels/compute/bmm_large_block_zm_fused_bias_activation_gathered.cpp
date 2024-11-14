@@ -10,9 +10,6 @@
 #include "compute_kernel_api/tile_move_copy.h"
 #include "mod_div_lib.h"
 
-#ifdef FUSE_BIAS
-#include "compute_kernel_api/bcast.h"
-#endif
 
 #include "compute_kernel_api/eltwise_unary/sfpu_split_includes.h"
 #include "debug/dprint.h"
@@ -48,57 +45,13 @@ FORCE_INLINE void reload_from_cb_to_dst(
         in0_cb_id, in1_cb_id, mm_partials_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
 }
 
-template <uint32_t out_subblock_w, uint32_t out_block_w>
-inline void reblock_and_untilize(
-    uint32_t num_out_subblocks_in_col,
-    uint32_t out_subblock_num_tiles,
-    uint32_t out_subblock_h,
-    uint32_t interm_cb_id,
-    uint32_t out_cb_id) {
-    uint32_t num_tiles_in_row_of_subblocks = mulsi3(out_subblock_num_tiles, num_out_subblocks_in_col);
-    cb_wait_front(interm_cb_id, num_tiles_in_row_of_subblocks);
-
-    uint32_t within_block_index = 0;
-    for (uint32_t h = 0; h < out_subblock_h; h++) {
-        uint32_t block_offset = 0;
-
-        cb_reserve_back(out_cb_id, out_block_w);
-        for (uint32_t n = 0; n < num_out_subblocks_in_col; n++) {
-            tile_regs_acquire();
-            for (uint32_t w = 0; w < out_subblock_w; w++) {
-                uint32_t tile_index = block_offset + within_block_index + w;
-                copy_tile(interm_cb_id, tile_index, w);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dst<out_subblock_w, out_block_w>(out_cb_id, 1, n);
-            tile_regs_release();
-            block_offset += out_subblock_num_tiles;
-        }
-        cb_push_back(out_cb_id, out_block_w);
-
-        within_block_index += out_subblock_w;
-    }
-    cb_pop_front(interm_cb_id, num_tiles_in_row_of_subblocks);
-}
-
 void MAIN {
 // RUNTIME ARGS
-#ifdef MATMUL_DRAM_SHARDED
-    const bool is_worker_core = get_arg_val<uint32_t>(0) == 1;
-    // if not worker core, skip
-    if (not is_worker_core) {
-        return;
-    }
-#endif
 
     // Runtime args
     uint32_t rt_args_idx = 0;
     uint32_t ring_idx = get_arg_val<uint32_t>(rt_args_idx++);
     bool master_reducer = (bool)get_arg_val<uint32_t>(rt_args_idx++);
-
-    uint32_t is_master_reducer = master_reducer ? 1 : 0;
-    UNPACK(DPRINT << "[compure]: is_master_reducer: " << is_master_reducer << ENDL());
 
     constexpr uint32_t in0_block_w = get_compile_time_arg_val(0);        // inner block size in tiles
     constexpr uint32_t in0_num_subblocks = get_compile_time_arg_val(1);  // outer row block size (in inner row blocks)
@@ -120,6 +73,8 @@ void MAIN {
     constexpr uint32_t num_reducer_partials = get_compile_time_arg_val(14);
 
     constexpr uint32_t out_block_w = out_subblock_w * in1_num_subblocks;
+    constexpr uint32_t in1_width_in_tiles = in1_per_core_w * batch;
+
 
     constexpr uint32_t in0_cb_id = tt::CB::c_in0;
     constexpr uint32_t in1_cb_id = tt::CB::c_in1;
@@ -129,13 +84,7 @@ void MAIN {
     constexpr uint32_t reducer_cb_id = tt::CB::c_intermed1;
 
     constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? mm_partials_cb_id : out_cb_id;
-
-#ifdef FUSE_BIAS
-    constexpr uint32_t bias_cb_id = tt::CB::c_in3;
-    constexpr uint32_t mm_out_cb_id = mm_partials_cb_id;
-#else
     const uint32_t mm_out_cb_id = master_reducer && num_reducer_partials > 1 ? reducer_cb_id : out_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
-#endif
 
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
@@ -150,6 +99,9 @@ void MAIN {
     constexpr bool spill = num_blocks > 1 && (out_block_num_tiles / out_subblock_num_tiles) > 1;
 
     mm_block_init(in0_cb_id, in1_cb_id, mm_partials_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
+
+    // Wait for the entire local shard
+    cb_wait_front(in1_cb_id, in1_block_num_tiles * num_blocks * batch);
     for (uint32_t b = 0; b < batch; b++) {
         bool enable_reload = false;
         uint32_t out_num_tiles_to_wait = out_subblock_num_tiles;
@@ -165,7 +117,6 @@ void MAIN {
             PACK((pack_reconfig_data_format(mm_partials_cb_id)));
         }
 
-        cb_wait_front(in1_cb_id, in1_block_num_tiles * num_blocks);
         for (uint32_t block = 0; block < num_blocks; block++) {
             const uint32_t input_cb_id = block == 0 ? in0_cb_id : in2_cb_id;
             bool last_out = block == (num_blocks - 1);
@@ -179,9 +130,14 @@ void MAIN {
 
             cb_wait_front(input_cb_id, in0_block_num_tiles);
 
+            // Offset used to select the correct shard in K and N dimension,
+            // Based on the ring_idx and chunk number, respectively
+            uint32_t in1_batch_offset = in1_per_core_w * b;
+            uint32_t in1_ring_offset = in0_block_w * ((ring_idx + block) % num_blocks);
+
             int in0_index_subblock_offset = 0;
             for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
-                int in1_index_subblock_offset = in1_block_num_tiles * ((ring_idx + block) % num_blocks);
+                int in1_index_subblock_offset = in1_batch_offset + (in1_ring_offset * in1_width_in_tiles);
                 for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
                     tile_regs_acquire();
                     if (enable_reload) {
@@ -217,7 +173,7 @@ void MAIN {
                             out_subblock_h,
                             in0_block_w);
                         in0_index++;                  // stride right by 1
-                        in1_index += in1_per_core_w;  // to stride down by 1 need to stride by in_per_core_w (should be
+                        in1_index += in1_width_in_tiles;  // to stride down by 1 need to stride by in_per_core_w (should be
                                                       // called in1_block_w)
                     }
 
@@ -241,15 +197,8 @@ void MAIN {
 #endif
 
 #ifdef PACKER_L1_ACC
-#ifdef FUSE_BIAS
-                        if (block == 0) {  // no accumulation for first iteration
-                            PACK((llk_pack_reconfig_l1_acc(0)));
-                        } else {
-                            PACK((llk_pack_reconfig_l1_acc(1)));
-                        }
-#else
+
                         PACK((llk_pack_reconfig_l1_acc(0)));
-#endif
 #endif
 
                         uint32_t start_dst_index = 0;
@@ -291,16 +240,6 @@ void MAIN {
             }
 
 #ifdef PACKER_L1_ACC
-#ifdef FUSE_BIAS
-            if (block < num_blocks - 1 && spill) {
-                // Wait for l1 accumulation to populate interm buffer,
-                // then pop to update fifo rd pointer
-                cb_wait_front(mm_partials_cb_id, out_block_num_tiles);
-                cb_pop_front(mm_partials_cb_id, out_block_num_tiles);
-            }
-            // never reload when with bias, bias uses interm buffer
-            enable_reload = false;
-#else
             // Last iteration does spill and reload to output buffer
             if (block < num_blocks - 2 && spill) {
                 cb_wait_front(mm_partials_cb_id, out_block_num_tiles);
@@ -309,7 +248,6 @@ void MAIN {
             if (block == num_blocks - 2 && spill) {
                 enable_reload = true;
             }  // reload when last iteration
-#endif
 #else
             if constexpr (spill) {
                 enable_reload = true;
@@ -318,7 +256,6 @@ void MAIN {
 
             cb_pop_front(input_cb_id, in0_block_num_tiles);
         }
-        cb_pop_front(in1_cb_id, in1_block_num_tiles * num_blocks);
 
         if (master_reducer && num_reducer_partials > 1) {
             /*
@@ -343,9 +280,7 @@ void MAIN {
 
                     // If number of partials isn't even, then load the first partial to dst to accum
                     if (p == 0 && (num_reducer_partials % 2 != 0)) {
-                        copy_tile_to_dst_init_short();
                         copy_tile(reducer_cb_id, (out_block_num_tiles * p) + t, t);
-                        add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
                     } else {
                         add_tiles(
                             reducer_cb_id,
@@ -362,99 +297,19 @@ void MAIN {
             }
             release_dst();
             cb_push_back(out_cb_id, out_block_num_tiles);
-        } else {
+            cb_pop_front(reducer_cb_id, out_block_num_tiles * num_reducer_partials); // Done with partials
+        } else if (batch == 1) {
             return;
         }
 
-#ifdef FUSE_BIAS
-#ifdef PACK_RELU
-        // if last block we pack the final result with relu enabled
-        PACK((llk_pack_relu_config(ReluType::ZERO_RELU)));
-#endif
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-        PACK((pack_reconfig_data_format(out_cb_id)));
-#endif
-#ifdef PACKER_L1_ACC
-        PACK((llk_pack_reconfig_l1_acc(0)));
-#endif
-
-        reconfig_data_format(in1_cb_id, mm_partials_cb_id, in0_cb_id, bias_cb_id);
-        add_bcast_rows_init_short();
-        // reconfigure unpacker df for src B
-        cb_wait_front(bias_cb_id, in1_per_core_w);
-        for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
-            int in1_index_subblock_offset = 0;
-            for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
-                // Redundant wait since we know data was just pushed
-                cb_wait_front(mm_partials_cb_id, out_subblock_num_tiles);
-                tile_regs_acquire();
-                for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
-                    uint32_t bcast_tile_idx = in1_index_subblock_offset;
-                    for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
-                        add_tiles_bcast_rows(mm_partials_cb_id, bias_cb_id, i, bcast_tile_idx, i);
-                        bcast_tile_idx++;
-                    }
-                }
-// if there's no SFPU fusion, we commit the regs so packer can start packing
-#ifndef SFPU_OP_INIT_ACTIVATION
-                tile_regs_commit();
-#endif
-
-                cb_pop_front(mm_partials_cb_id, out_subblock_num_tiles);
-
-// sfpu activation
-#ifdef SFPU_OP_INIT_ACTIVATION
-                for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-                    SFPU_OP_FUNC_ACTIVATION
-                }
-                tile_regs_commit();
-#endif
-
-                // Pack out to output buffer
-                cb_reserve_back(untilize_mode_out_cb_id, out_subblock_num_tiles);
-                tile_regs_wait();
-                for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-                    pack_tile(i, untilize_mode_out_cb_id);
-                }
-                tile_regs_release();
-                cb_push_back(untilize_mode_out_cb_id, out_subblock_num_tiles);
-
-                in1_index_subblock_offset += out_subblock_w;
-            }
-        }
-#endif  // FUSE_BIAS
-        if constexpr (untilize_out) {
-#ifdef PACK_RELU
-            PACK((llk_pack_relu_config(ReluType::NO_RELU)));
-#endif  // PACK_RELU
-#ifndef FUSE_BIAS
-            reconfig_data_format_srca(in1_cb_id, mm_partials_cb_id);
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-            PACK((pack_reconfig_data_format(out_cb_id)));
-#endif
-#ifdef PACKER_L1_ACC
-            PACK((llk_pack_reconfig_l1_acc(0)));
-#endif
-#endif  // FUSE_BIAS
-            pack_untilize_dst_init_short<out_subblock_w, out_block_w>(out_cb_id);
-            copy_tile_to_dst_init_short();
-            for (uint32_t in0_subblock_i = 0; in0_subblock_i < in0_num_subblocks; ++in0_subblock_i) {
-                reblock_and_untilize<out_subblock_w, out_block_w>(
-                    in1_num_subblocks, out_subblock_num_tiles, out_subblock_h, mm_partials_cb_id, out_cb_id);
-            }
-            pack_untilize_uninit(mm_partials_cb_id);
-        }
         if constexpr (batch > 1) {
             // reconfigure init for matmul
             mm_block_init_short(in0_cb_id, in1_cb_id, 0, out_subblock_w, out_subblock_h, in0_block_w);
-#ifdef FUSE_BIAS
-            // reconfigure unpacker df for src A and src B
-            reconfig_data_format(mm_partials_cb_id, in1_cb_id, bias_cb_id, in0_cb_id);
-#else
+
             // reconfigure unpacker df for src A
             reconfig_data_format_srca(mm_partials_cb_id, in1_cb_id);
-#endif
         }
     }
+    cb_pop_front(in1_cb_id, in1_block_num_tiles * num_blocks * batch);
 }
 }  // namespace NAMESPACE

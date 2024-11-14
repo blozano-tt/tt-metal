@@ -25,6 +25,7 @@ void kernel_main() {
     constexpr uint32_t num_reducer_partials = get_compile_time_arg_val(3);
     constexpr uint32_t out_block_num_tiles = get_compile_time_arg_val(4);
     uint32_t reducer_semaphore_addr = get_semaphore(get_compile_time_arg_val(5));
+    volatile tt_l1_ptr uint32_t* l1_reducer_sem_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reducer_semaphore_addr);
 
 
     constexpr uint32_t cb_id_in1 = 1;
@@ -34,51 +35,55 @@ void kernel_main() {
     constexpr uint32_t shard_size_in_tiles = shard_width_in_tiles * shard_height_in_tiles;
     constexpr uint32_t out_block_size_in_bytes = out_block_num_tiles * get_tile_size(reducer_cb_id);
 
+    cb_reserve_back(cb_id_in1, shard_size_in_tiles);
+    cb_push_back(cb_id_in1, shard_size_in_tiles);
+
     for (uint32_t b = 0; b < batch; ++b) {
-        cb_reserve_back(cb_id_in1, shard_size_in_tiles);
-        cb_push_back(cb_id_in1, shard_size_in_tiles);
-    }
 
-    // DPRINT some info
-    uint32_t is_master_reducer = master_reducer ? 1 : 0;
-    DPRINT << "[reader]: master_reducer: " << is_master_reducer << ENDL();
-    DPRINT << "[reader]: reducer_idx: " << reducer_idx << ENDL();
-    DPRINT << "[reader]: master_reducer_core_noc_x: " << master_reducer_core_noc_x << ENDL();
-    DPRINT << "[reader]: master_reducer_core_noc_y: " << master_reducer_core_noc_y << ENDL();
-    DPRINT << "[reader]: num_reducer_partials: " << num_reducer_partials << ENDL();
-    DPRINT << "[reader]: out_block_num_tiles: " << out_block_num_tiles << ENDL();
-    DPRINT << "[reader]: reducer_semaphore_addr: " << reducer_semaphore_addr << ENDL();
-    DPRINT << "[reader]: out_block_size_in_bytes: " << out_block_size_in_bytes << ENDL();
+        if (!master_reducer) {
+            /*
+            1. Wait front on the tiles in the output buffer.
+                Here, the wait front must be at the same granularity as the out_block_num_tiles (for now)
+            2. noc_async_write the tiles to the reducer core
+            3. noc_semaphore_inc the semaphore on the reducer core
+            */
 
-    if (!master_reducer) {
-        /*
-        1. Wait front on the tiles in the output buffer.
-            Here, the wait front must be at the same granularity as the out_block_num_tiles (for now)
-        2. noc_async_write the tiles to the reducer core
-        3. noc_semaphore_inc the semaphore on the reducer core
-        */
+            // Clear local semaphore
+            // noc_semaphore_set(l1_reducer_sem_addr, 0);
 
-        uint64_t remote_reducer_semaphore_addr = get_noc_addr(master_reducer_core_noc_x, master_reducer_core_noc_y, reducer_semaphore_addr, noc);
-        // NOTE: Using read ptr as address to the start of the buffer is needed
-        uint32_t local_l1_write_addr = get_read_ptr(reducer_cb_id) + out_block_size_in_bytes * reducer_idx;
-        uint64_t remote_l1_write_addr = get_noc_addr(master_reducer_core_noc_x, master_reducer_core_noc_y, local_l1_write_addr, noc);
+            uint64_t remote_reducer_semaphore_addr = get_noc_addr(master_reducer_core_noc_x, master_reducer_core_noc_y, reducer_semaphore_addr, noc);
+            // NOTE: Using read ptr as address to the start of the buffer is needed
+            uint32_t local_l1_write_addr = get_read_ptr(reducer_cb_id) + out_block_size_in_bytes * reducer_idx;
+            uint64_t remote_l1_write_addr = get_noc_addr(master_reducer_core_noc_x, master_reducer_core_noc_y, local_l1_write_addr, noc);
 
-        cb_wait_front(out_cb_id, out_block_num_tiles);
-        noc_async_write(get_read_ptr(out_cb_id), remote_l1_write_addr, out_block_size_in_bytes, noc);
-        noc_semaphore_inc(remote_reducer_semaphore_addr, 1, noc);
-    } else if (num_reducer_partials > 1) {
-        /*
-        1. noc_semaphore wait on the semaphore to wait for all incoming data to reduce
-        2. push_back on the correct amount of data in the reducer_cb,
-            so that the compute kernel can start the reduction process
-        */
+            cb_wait_front(out_cb_id, out_block_num_tiles);
+            noc_async_write(get_read_ptr(out_cb_id), remote_l1_write_addr, out_block_size_in_bytes, noc);
+            noc_semaphore_inc(remote_reducer_semaphore_addr, 1, noc);
+            // cb_pop_front(out_cb_id, out_block_num_tiles);
 
-        volatile tt_l1_ptr uint32_t* l1_reducer_sem_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reducer_semaphore_addr);
+            // Wait for go-ahead signal from reducers
+            // noc_semaphore_wait(l1_reducer_sem_addr, 1);
+        } else if (num_reducer_partials > 1) {
+            /*
+            1. noc_semaphore wait on the semaphore to wait for all incoming data to reduce
+            2. push_back on the correct amount of data in the reducer_cb,
+                so that the compute kernel can start the reduction process
+            */
 
-        noc_semaphore_wait_min(l1_reducer_sem_addr, num_reducer_partials - 1);
-        cb_reserve_back(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1));
-        cb_push_back(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1));
+            noc_semaphore_wait_min(l1_reducer_sem_addr, (b + 1) * (num_reducer_partials - 1));
+            // noc_semaphore_set(l1_reducer_sem_addr, 0);
 
-        // NOTE: Future optimization: change the granularity for the the wait and push
+            cb_reserve_back(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1));
+            cb_push_back(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1));
+
+            // Wait to finish reduction
+            cb_wait_front(out_cb_id, out_block_num_tiles * (b + 1));
+            // TODO: Send all reduce fusion signal
+
+            // Send the go-ahead signal to the slave cores
+
+
+            // NOTE: Future optimization: change the granularity for the the wait and push
+        }
     }
 }

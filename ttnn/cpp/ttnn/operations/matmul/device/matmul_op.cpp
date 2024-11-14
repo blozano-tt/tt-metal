@@ -1142,7 +1142,11 @@ void Matmul::validate(
                     }
                     if (input_tensor_b.buffer()->buffer_type() == tt_metal::BufferType::L1 && input_tensor_b.memory_config().is_sharded()) {
                         TT_FATAL(this->output_mem_config.memory_layout == TensorMemoryLayout::WIDTH_SHARDED, "Operand B can only be interleaved or L1 width sharded.");
-                        TT_FATAL(program_config.per_core_N == (input_tensor_b.shard_spec().value().shape[1] / in1_tile_shape[1]), "Shard width must match per core N.");
+                        if (program_config.gather_in0) {
+                            TT_FATAL(program_config.per_core_N * program_config.n_chunks == (input_tensor_b.shard_spec().value().shape[1] / in1_tile_shape[1]), "Shard width must match per core N.");
+                        } else {
+                            TT_FATAL(program_config.per_core_N == (input_tensor_b.shard_spec().value().shape[1] / in1_tile_shape[1]), "Shard width must match per core N.");
+                        }
                         if (optional_bias.has_value()) {
                             TT_FATAL(
                                 input_tensor_b.shard_spec().value().shape[1] == optional_bias.value().shard_spec().value().shape[1],
@@ -1610,6 +1614,7 @@ operation::ProgramWithCallbacks Matmul::create_program(
                     program_config.mcast_in0,
                     program_config.gather_in0,
                     program_config.num_reducer_partials,
+                    program_config.n_chunks,
                     this->untilize_out);
             } else if constexpr (std::is_same_v<
                                      ProgramConfigType,

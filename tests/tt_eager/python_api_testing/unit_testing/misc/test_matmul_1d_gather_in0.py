@@ -23,7 +23,7 @@ random.seed(10)
 @pytest.mark.skipif(is_grayskull(), reason="GS does not support fp32")
 @pytest.mark.parametrize("has_bias", [False], ids=["no_bias"])
 @pytest.mark.parametrize(
-    "B, M, K, N, in0_dtype, in1_dtype, fidelity, packer_l1_acc, fp32_acc_mode, grid, num_reducer_partials",
+    "B, M, K, N, in0_dtype, in1_dtype, fidelity, packer_l1_acc, fp32_acc_mode, grid, num_reducer_partials, n_chunks",
     [
         # # 32, 2304, 3840
         # (1, 32, 2304, 3840, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3)),
@@ -49,8 +49,8 @@ random.seed(10)
         # (11, 32, 64, 64, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.MathFidelity.HiFi4, True, True, (2, 1)),
         # (1, 32, 128, 128, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 2),
         # 6 partials on 24 cores
-        (1, 32, 2304 // 6, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 1),
-        (1, 32, 2304, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 6),
+        (1, 32, 2304 // 6, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 1, 1),
+        (1, 32, 2304, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 6, 1),
         # 3 partials on 24 cores
         (
             1,
@@ -64,8 +64,23 @@ random.seed(10)
             True,
             (8, 1),
             1,
+            1,
         ),
-        (1, 32, 2304, (3584 + 512) // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3),
+        (
+            1,
+            32,
+            2304,
+            (3584 + 512) // 4,
+            ttnn.bfloat16,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            True,
+            True,
+            (8, 3),
+            3,
+            1,
+        ),
+        (1, 32, 2304, (3584 + 512), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3, 4),
     ],
 )
 @pytest.mark.parametrize(
@@ -94,13 +109,16 @@ def test_multi_core_matmul_1d_wh(
     activation,
     grid,
     num_reducer_partials,
+    n_chunks,
     use_arbitrary_cores,
     function_level_defaults,
 ):
     assert not has_bias, "Bias not supported for gather_in0 mode."
 
+    N = N // n_chunks
+
     in0_shape = [1, B, M, K]
-    in1_shape = [1, 1, K, N]
+    in1_shape = [1, n_chunks, K, N]
     num_cores = grid[0] * grid[1]
 
     M *= B  # Fuse batch always enabled
@@ -161,6 +179,8 @@ def test_multi_core_matmul_1d_wh(
             num_cores // num_reducer_partials, compute_grid_size, row_wise=True
         )
 
+    N_shard = N // (num_cores // num_reducer_partials) * n_chunks
+
     in0_sharded_mem_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
@@ -177,7 +197,7 @@ def test_multi_core_matmul_1d_wh(
         ttnn.BufferType.L1,
         ttnn.ShardSpec(
             core_range_set,
-            [K // num_reducer_partials, N // (num_cores // num_reducer_partials)],
+            [K // num_reducer_partials, N_shard],
             ttnn.ShardOrientation.ROW_MAJOR,
             False,
         ),
@@ -188,7 +208,7 @@ def test_multi_core_matmul_1d_wh(
         ttnn.BufferType.L1,
         ttnn.ShardSpec(
             output_core_range_set,
-            [M, N // (num_cores // num_reducer_partials)],
+            [M, N_shard],
             ttnn.ShardOrientation.ROW_MAJOR,
             False,
         ),
@@ -196,6 +216,26 @@ def test_multi_core_matmul_1d_wh(
 
     in0 = torch.randn(in0_shape)
     in1 = torch.randn(in1_shape)
+
+    """
+    Since the n_chunks will be folded over each other in the matmul,
+    we need to interleave the n_chunks dimension with the N dimension.
+
+    x = torch.tensor([[[0, 1, 2, 3, 4],
+                     [5, 6, 7, 8, 9]],
+
+                    [[10, 11, 12, 13, 14],
+                     [15, 16, 17, 18, 19]]])
+
+    Turns into:
+
+    y = tensor([[[[ 0, 10,  1, 11,  2, 12,  3, 13,  4, 14],
+                  [ 5, 15,  6, 16,  7, 17,  8, 18,  9, 19]]]])
+
+    Because there are N cores in the matmul, and each core will concat the n_chunks dimension.
+    And the final output returned will be a concatenation of all the cores
+    """
+    in1 = in1.permute(0, 2, 3, 1).reshape(1, 1, K, N * n_chunks)
 
     in0_t = ttnn.from_torch(
         in0,
@@ -224,6 +264,7 @@ def test_multi_core_matmul_1d_wh(
         mcast_in0=False,
         gather_in0=True,
         num_reducer_partials=num_reducer_partials,
+        n_chunks=n_chunks,
     )
 
     compute_kernel_config = ttnn.WormholeComputeKernelConfig(

@@ -1619,6 +1619,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     uint32_t per_core_N,
     std::optional<UnaryWithParam> fused_activation,
     uint32_t num_reducer_partials,
+    uint32_t n_chunks,
     tt_metal::Buffer* in0_buffer,
     tt_metal::Buffer* in1_buffer,
     tt_metal::Buffer* out_buffer,
@@ -1663,7 +1664,8 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     /* in1 */
     uint32_t in1_shard_height_in_tiles = in1_buffer->shard_spec().shape()[0] / in1_tile.get_tile_shape()[0];
-    uint32_t in1_CB_tiles = in1_shard_height_in_tiles * per_core_N;
+    uint32_t in1_shard_width_in_tiles = in1_buffer->shard_spec().shape()[1] / in1_tile.get_tile_shape()[1];
+    uint32_t in1_CB_tiles = in1_shard_height_in_tiles * in1_shard_width_in_tiles;
     uint32_t in1_CB_size = in1_CB_tiles * in1_single_tile_size;
 
     /* in2 */
@@ -1673,7 +1675,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     /* out */
     uint32_t out_block_tiles = per_core_M * per_core_N;
-    uint32_t out_CB_tiles = out_block_tiles;  // No double buffer
+    uint32_t out_CB_tiles = out_block_tiles * n_chunks;  // No double buffer
     uint32_t out_CB_size = out_CB_tiles * output_single_tile_size;
     uint32_t interm0_CB_size = out_CB_tiles * interm0_single_tile_size;
 
@@ -1688,15 +1690,15 @@ operation::ProgramWithCallbacks create_program_gather_in0(
     std::vector<uint32_t> in0_sender_compile_time_args = {
         (std::uint32_t) in0_shard_width_in_tiles,
         (std::uint32_t) per_core_M, // in0_shard_height_in_tiles
-        (std::uint32_t) B,  // batch
+        (std::uint32_t) B * n_chunks,  // batch
         (std::uint32_t) ring_size, // ring_size
         (std::uint32_t) in0_signal_semaphore_id,
     };
 
     std::vector<uint32_t> in1_sender_writer_compile_time_args = {
-        (std::uint32_t) per_core_N, // in1_shard_width_in_tiles
+        (std::uint32_t) in1_shard_width_in_tiles, // in1_shard_width_in_tiles
         (std::uint32_t) in1_shard_height_in_tiles,
-        (std::uint32_t) B,  // batch
+        (std::uint32_t) B * n_chunks,  // batch
 
         (std::uint32_t) num_reducer_partials, // num_reducers
         (std::uint32_t) out_block_tiles, // out_block_num_tiles
@@ -1725,7 +1727,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         out_subblock_h,          // out_subblock_h
         out_subblock_w,          // out_subblock_w
         out_subblock_num_tiles,  // out_subblock_num_tiles
-        B,                       // batch
+        B * n_chunks,            // batch
         out_block_tiles,         // out_block_num_tiles
 
         untilize_out,  // untilize_out
@@ -1853,7 +1855,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     uint32_t reducer_cb_index = 25; // intermed 1
     tt_metal::CircularBufferConfig reducer_cb_config =
-        tt_metal::CircularBufferConfig(out_CB_size * num_reducer_partials, {{reducer_cb_index, output_data_format}})
+        tt_metal::CircularBufferConfig(out_CB_size / n_chunks * num_reducer_partials, {{reducer_cb_index, output_data_format}})
             .set_page_size(reducer_cb_index, output_single_tile_size)
             .set_tile_dims(reducer_cb_index, output_tile);
     auto cb_reducer = tt_metal::CreateCircularBuffer(program, all_cores, reducer_cb_config);
@@ -1986,6 +1988,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
     bool mcast_in0,
     bool gather_in0,
     uint32_t num_reducer_partials,
+    uint32_t n_chunks,
     bool untilize_out,
     std::optional<ttnn::experimental::ccl::MatmulFusedOpSignaler> &fused_op_signaler) {
     const auto &ashape = a.get_legacy_shape(), bshape = b.get_legacy_shape();
@@ -2048,7 +2051,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
     uint32_t B = get_batch_size(ashape);
     uint32_t Mt = ashape[-2] / in0_tile_shape[0];
     uint32_t Kt = ashape[-1] / in0_tile_shape[1];
-    uint32_t Nt = bshape[-1] / in1_tile_shape[1];
+    uint32_t Nt = bshape[-1] / in1_tile_shape[1] / n_chunks;
 
     if (fuse_batch) {
         Mt = B * Mt;
@@ -2114,6 +2117,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_(
             per_core_N,
             fused_activation,
             num_reducer_partials,
+            n_chunks,
             in0_buffer,
             in1_buffer,
             out_buffer,
@@ -2223,6 +2227,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized(
     bool mcast_in0,
     bool gather_in0,
     uint32_t num_reducer_partials,
+    uint32_t n_chunks,
     bool untilize_out) {
 
     tt_metal::Program program{}; /* Create a program */
@@ -2247,6 +2252,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized(
         mcast_in0,
         gather_in0,
         num_reducer_partials,
+        n_chunks,
         untilize_out,
         empty_fused_op_signaler);
 }
@@ -2284,6 +2290,7 @@ operation::ProgramWithCallbacks matmul_multi_core_reuse_mcast_1d_optimized_helpe
         config.mcast_in0,
         config.gather_in0,
         config.num_reducer_partials,
+        config.n_chunks,
         untilize_out,
         fused_op_signaler);
 }

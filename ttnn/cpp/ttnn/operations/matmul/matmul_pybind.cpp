@@ -106,6 +106,7 @@ void py_module(py::module& module) {
                 std::optional<UnaryWithParam>,
                 bool,
                 bool,
+                std::size_t,
                 std::size_t>(),
             py::kw_only(),
             py::arg("compute_with_storage_grid_size"),
@@ -118,7 +119,8 @@ void py_module(py::module& module) {
             py::arg("fused_activation"),
             py::arg("mcast_in0").noconvert(),
             py::arg("gather_in0").noconvert() = false,
-            py::arg("num_reducer_partials").noconvert() = 1)
+            py::arg("num_reducer_partials").noconvert() = 1,
+            py::arg("n_chunks").noconvert() = 1)
         .def_readwrite(
             "compute_with_storage_grid_size",
             &MatmulMultiCoreReuseMultiCast1DProgramConfig::compute_with_storage_grid_size)
@@ -131,7 +133,8 @@ void py_module(py::module& module) {
         .def_readwrite("fused_activation", &MatmulMultiCoreReuseMultiCast1DProgramConfig::fused_activation)
         .def_readwrite("mcast_in0", &MatmulMultiCoreReuseMultiCast1DProgramConfig::mcast_in0)
         .def_readwrite("gather_in0", &MatmulMultiCoreReuseMultiCast1DProgramConfig::gather_in0)
-        .def_readwrite("num_reducer_partials", &MatmulMultiCoreReuseMultiCast1DProgramConfig::num_reducer_partials);
+        .def_readwrite("num_reducer_partials", &MatmulMultiCoreReuseMultiCast1DProgramConfig::num_reducer_partials)
+        .def_readwrite("n_chunks", &MatmulMultiCoreReuseMultiCast1DProgramConfig::n_chunks);
 
     auto matmul_multi_core_reuse_multicast_dram_sharded_program_config =
         tt_serializable_class<MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig>(
