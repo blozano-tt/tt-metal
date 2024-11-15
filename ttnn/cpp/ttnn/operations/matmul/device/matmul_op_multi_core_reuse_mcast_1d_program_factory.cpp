@@ -1777,6 +1777,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         tt_metal::DataMovementConfig{
             .processor = tt_metal::DataMovementProcessor::RISCV_0,
             .noc = in1_noc,
+            .noc_mode = tt_metal::NOC_MODE::DM_DYNAMIC_NOC,
             .compile_args = in1_sender_writer_compile_time_args});
 
     auto mm_kernel = tt_metal::CreateKernel(
@@ -1860,6 +1861,13 @@ operation::ProgramWithCallbacks create_program_gather_in0(
             .set_tile_dims(reducer_cb_index, output_tile);
     auto cb_reducer = tt_metal::CreateCircularBuffer(program, all_cores, reducer_cb_config);
 
+    uint32_t partial_cb_index = 26; // intermed 2
+    tt_metal::CircularBufferConfig partial_cb_config =
+        tt_metal::CircularBufferConfig(out_CB_size / n_chunks, {{partial_cb_index, output_data_format}})
+            .set_page_size(partial_cb_index, output_single_tile_size)
+            .set_tile_dims(partial_cb_index, output_tile);
+    auto cb_partial = tt_metal::CreateCircularBuffer(program, all_cores, partial_cb_config);
+
     /* Runtime args */
     const auto& cores = corerange_to_cores(all_cores, std::nullopt, row_major);
     for (uint32_t i = 0; i < num_cores; ++i) {
@@ -1898,6 +1906,16 @@ operation::ProgramWithCallbacks create_program_gather_in0(
         if (master_reducer) {
             mm_in1_args.push_back(0); // Placeholder for master reducer coords
             mm_in1_args.push_back(0); // Placeholder for master reducer coords
+
+            for (uint32_t p = 1; p < num_reducer_partials; ++p) {
+                const auto& slave_reducer_core = cores[p * ring_size + ring_idx];
+                const auto& slave_reducer_core_noc = device->worker_core_from_logical_core(slave_reducer_core);
+
+                mm_in1_args.push_back(slave_reducer_core_noc.x);
+                mm_in1_args.push_back(slave_reducer_core_noc.y);
+                mm_in1_args.push_back(get_preferred_noc(core_noc.x, slave_reducer_core_noc.x, device));
+            }
+
         } else {
             const auto& master_reducer_core = cores[ring_idx];
             const auto& master_reducer_core_noc = device->worker_core_from_logical_core(master_reducer_core);

@@ -82,9 +82,10 @@ void MAIN {
     constexpr uint32_t out_cb_id = tt::CB::c_out0;
     constexpr uint32_t mm_partials_cb_id = tt::CB::c_intermed0;
     constexpr uint32_t reducer_cb_id = tt::CB::c_intermed1;
+    constexpr uint32_t partial_cb_id = tt::CB::c_intermed2;
 
     constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? mm_partials_cb_id : out_cb_id;
-    const uint32_t mm_out_cb_id = master_reducer && num_reducer_partials > 1 ? reducer_cb_id : out_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
+    const uint32_t mm_out_cb_id = num_reducer_partials > 1 ? (master_reducer ? reducer_cb_id : partial_cb_id) : out_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
 
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
