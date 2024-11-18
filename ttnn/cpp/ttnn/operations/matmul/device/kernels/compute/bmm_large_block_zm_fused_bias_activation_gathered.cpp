@@ -270,14 +270,21 @@ void MAIN {
 
             // The only required call from binary_op_init_common, that doesn't lead to packer overflow, is:
             UNPACK(( llk_unpack_AB_hw_configure_disaggregated<DST_ACCUM_MODE>(reducer_cb_id, reducer_cb_id) ));
-
-            cb_wait_front(partial_cb_id, out_block_num_tiles); // wait for the local partial
-            cb_wait_front(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1)); // wait for the remote partials
             cb_reserve_back(out_cb_id, out_block_num_tiles);
-
             bool acc_to_dst = true;
-            add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
+
             acquire_dst();
+
+            // Copy the local shard to dst
+            cb_wait_front(partial_cb_id, out_block_num_tiles); // wait for the local partial
+            if (num_reducer_partials % 2 != 0) {
+                copy_tile_to_dst_init_short(partial_cb_id);
+                copy_block_matmul_partials(partial_cb_id, 0, 0, out_block_num_tiles);
+            }
+
+            cb_wait_front(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1)); // wait for the remote partials
+            add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
+
             for (uint32_t t = 0; t < out_block_num_tiles; t++) {
                 for (uint32_t p = 0; p < num_reducer_partials; p++) {
 
@@ -289,9 +296,7 @@ void MAIN {
 
                     if (p == 0) {
                         if (num_reducer_partials % 2 != 0) {
-                            copy_tile_to_dst_init_short(partial_cb_id);
-                            copy_tile(partial_cb_id, t, t);
-                            add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
+                            // already copied to dst
                             continue; // Skip the addition step
                         } else {
                             cb_a = partial_cb_id;
@@ -309,8 +314,10 @@ void MAIN {
                     add_tiles(cb_a, cb_b, idx_a, idx_b, t);
                     p++; // Skip the next partial, as it was already added
                 }
-                pack_tile(t, out_cb_id, t);
             }
+
+            // Pack out
+            matmul_pack_tile(0, out_cb_id, out_block_num_tiles);
             release_dst();
             cb_push_back(out_cb_id, out_block_num_tiles);
             cb_pop_front(partial_cb_id, out_block_num_tiles); // Done with the local partial
