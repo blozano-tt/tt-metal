@@ -1856,7 +1856,7 @@ operation::ProgramWithCallbacks create_program_gather_in0(
 
     uint32_t reducer_cb_index = 25; // intermed 1
     tt_metal::CircularBufferConfig reducer_cb_config =
-        tt_metal::CircularBufferConfig(out_CB_size / n_chunks * num_reducer_partials, {{reducer_cb_index, output_data_format}})
+        tt_metal::CircularBufferConfig(out_CB_size / n_chunks * (num_reducer_partials - 1), {{reducer_cb_index, output_data_format}})
             .set_page_size(reducer_cb_index, output_single_tile_size)
             .set_tile_dims(reducer_cb_index, output_tile);
     auto cb_reducer = tt_metal::CreateCircularBuffer(program, all_cores, reducer_cb_config);

@@ -85,7 +85,7 @@ void MAIN {
     constexpr uint32_t partial_cb_id = tt::CB::c_intermed2;
 
     constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? mm_partials_cb_id : out_cb_id;
-    const uint32_t mm_out_cb_id = num_reducer_partials > 1 ? (master_reducer ? reducer_cb_id : partial_cb_id) : out_cb_id; // NOTE: Overriding mm_out_cb_id to use reducer_cb_id
+    const uint32_t mm_out_cb_id = num_reducer_partials > 1 ? partial_cb_id : out_cb_id;
 
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
@@ -268,9 +268,11 @@ void MAIN {
                 - out_block_num_tiles fits fully in dst
             */
 
-            binary_op_init_common(reducer_cb_id, reducer_cb_id); // General Init for all binary ops
+            // The only required call from binary_op_init_common, that doesn't lead to packer overflow, is:
+            UNPACK(( llk_unpack_AB_hw_configure_disaggregated<DST_ACCUM_MODE>(reducer_cb_id, reducer_cb_id) ));
 
-            cb_wait_front(reducer_cb_id, out_block_num_tiles * num_reducer_partials);
+            cb_wait_front(partial_cb_id, out_block_num_tiles); // wait for the local partial
+            cb_wait_front(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1)); // wait for the remote partials
             cb_reserve_back(out_cb_id, out_block_num_tiles);
 
             bool acc_to_dst = true;
@@ -279,28 +281,39 @@ void MAIN {
             for (uint32_t t = 0; t < out_block_num_tiles; t++) {
                 for (uint32_t p = 0; p < num_reducer_partials; p++) {
 
-                    // If number of partials isn't even, then load the first partial to dst to accum
-                    if (p == 0 && (num_reducer_partials % 2 != 0)) {
-                        copy_tile(reducer_cb_id, (out_block_num_tiles * p) + t, t);
+                    uint32_t cb_a = 0;
+                    uint32_t cb_b = 0;
+
+                    uint32_t idx_a = 0;
+                    uint32_t idx_b = 0;
+
+                    if (p == 0) {
+                        if (num_reducer_partials % 2 != 0) {
+                            copy_tile_to_dst_init_short(partial_cb_id);
+                            copy_tile(partial_cb_id, t, t);
+                            add_tiles_init(reducer_cb_id, reducer_cb_id, acc_to_dst);
+                            continue; // Skip the addition step
+                        } else {
+                            cb_a = partial_cb_id;
+                            cb_b = reducer_cb_id;
+                            idx_a = t;
+                            idx_b = t;
+                        }
                     } else {
-                        add_tiles(
-                            reducer_cb_id,
-                            reducer_cb_id,
-                            (out_block_num_tiles * p) + t,
-                            (out_block_num_tiles * (p + 1)) + t,
-                            t
-                        );
-                        p++; // Skip the next partial, as it was already added
+                        cb_a = reducer_cb_id;
+                        cb_b = reducer_cb_id;
+                        idx_a = (out_block_num_tiles * (p - 1)) + t;
+                        idx_b = (out_block_num_tiles * p) + t;
                     }
 
+                    add_tiles(cb_a, cb_b, idx_a, idx_b, t);
+                    p++; // Skip the next partial, as it was already added
                 }
                 pack_tile(t, out_cb_id, t);
             }
             release_dst();
             cb_push_back(out_cb_id, out_block_num_tiles);
-            cb_pop_front(reducer_cb_id, out_block_num_tiles * num_reducer_partials); // Done with partials
-        } else if (batch == 1) {
-            return;
+            cb_pop_front(partial_cb_id, out_block_num_tiles); // Done with the local partial
         }
 
         if constexpr (batch > 1) {

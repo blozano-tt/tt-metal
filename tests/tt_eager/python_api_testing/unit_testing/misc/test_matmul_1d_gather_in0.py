@@ -80,7 +80,25 @@ random.seed(10)
             3,
             1,
         ),
+        # TG prefetch case
         (1, 32, 2304, (3584 + 512), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3, 4),
+        (1, 32, 2304, (3584 + 1024), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 2, 4),
+        (1, 32, 2304, (3584 + 256), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3, 3),
+        # Check if multi-batch works
+        (
+            1,
+            32,
+            2304,
+            (3584 + 2048 + 512),
+            ttnn.bfloat16,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            True,
+            True,
+            (8, 3),
+            1,
+            4,
+        ),
     ],
 )
 @pytest.mark.parametrize(
