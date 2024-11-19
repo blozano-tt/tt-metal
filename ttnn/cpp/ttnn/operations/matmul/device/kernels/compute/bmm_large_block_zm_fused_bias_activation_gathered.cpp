@@ -181,6 +181,9 @@ void MAIN {
 #endif  // SKIP_COMPUTE
 
                     if (last_out) {
+                        // The only case where we don't want to pack_out is when the master
+                        // reducer partial can stay in dst and can be accumulated on top of
+                        bool pack_out = num_reducer_partials == 1 || num_reducer_partials % 2 == 0 || !master_reducer;
 // If we fuse bias, we will pack out and run bias + optional sfpu in a separate loop
 #if not defined FUSE_BIAS and defined SFPU_OP_INIT_ACTIVATION
                         for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
@@ -188,11 +191,12 @@ void MAIN {
                         }
 #endif
 
-                        tile_regs_commit();
                         // Pack out to output buffer
                         cb_reserve_back(mm_out_cb_id, out_subblock_num_tiles);
-                        tile_regs_wait();
-
+                        if (pack_out) {
+                            tile_regs_commit();
+                            tile_regs_wait();
+                        }
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
                         PACK((pack_reconfig_data_format(mm_out_cb_id)));
 #endif
@@ -203,9 +207,11 @@ void MAIN {
 #endif
 
                         uint32_t start_dst_index = 0;
-                        matmul_pack_tile(start_dst_index, mm_out_cb_id, out_subblock_num_tiles);
 
-                        tile_regs_release();
+                        if (pack_out) {
+                            matmul_pack_tile(start_dst_index, mm_out_cb_id, out_subblock_num_tiles);
+                            tile_regs_release();
+                        }
                         cb_push_back(mm_out_cb_id, out_subblock_num_tiles);
 
 
@@ -273,13 +279,12 @@ void MAIN {
             cb_reserve_back(out_cb_id, out_block_num_tiles);
             bool acc_to_dst = true;
 
-            acquire_dst();
 
             // Copy the local shard to dst
             cb_wait_front(partial_cb_id, out_block_num_tiles); // wait for the local partial
-            if (num_reducer_partials % 2 != 0) {
-                copy_tile_to_dst_init_short(partial_cb_id);
-                copy_block_matmul_partials(partial_cb_id, 0, 0, out_block_num_tiles);
+            if (num_reducer_partials % 2 == 0) {
+                // Acquire lock when master partial needs to be added, instead of accumulated on top of
+                tile_regs_acquire();
             }
 
             cb_wait_front(reducer_cb_id, out_block_num_tiles * (num_reducer_partials - 1)); // wait for the remote partials
@@ -315,10 +320,12 @@ void MAIN {
                     p++; // Skip the next partial, as it was already added
                 }
             }
+            tile_regs_commit();
 
             // Pack out
+            tile_regs_wait();
             matmul_pack_tile(0, out_cb_id, out_block_num_tiles);
-            release_dst();
+            tile_regs_release();
             cb_push_back(out_cb_id, out_block_num_tiles);
             cb_pop_front(partial_cb_id, out_block_num_tiles); // Done with the local partial
         }

@@ -50,7 +50,20 @@ random.seed(10)
         # (1, 32, 128, 128, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 2),
         # 6 partials on 24 cores
         (1, 32, 2304 // 6, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (4, 1), 1, 1),
-        (1, 32, 2304, 3584 // 4, ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 6, 1),
+        (
+            1,
+            32,
+            2304,
+            3584 // 4,
+            ttnn.bfloat16,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            True,
+            True,
+            (8, 3),
+            6,
+            1,
+        ),  # fails b/c out_block_w > 4
         # 3 partials on 24 cores
         (
             1,
@@ -83,7 +96,20 @@ random.seed(10)
         # TG prefetch case
         (1, 32, 2304, (3584 + 512), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3, 4),
         (1, 32, 2304, (3584 + 1024), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 2, 4),
-        (1, 32, 2304, (3584 + 256), ttnn.bfloat16, ttnn.bfloat4_b, ttnn.MathFidelity.LoFi, True, True, (8, 3), 3, 3),
+        (
+            1,
+            32,
+            2304,
+            (3584 + 256),
+            ttnn.bfloat16,
+            ttnn.bfloat4_b,
+            ttnn.MathFidelity.LoFi,
+            True,
+            True,
+            (8, 3),
+            3,
+            3,
+        ),  # fails b/c out_block_w > 4
         # Check if multi-batch works
         (
             1,
