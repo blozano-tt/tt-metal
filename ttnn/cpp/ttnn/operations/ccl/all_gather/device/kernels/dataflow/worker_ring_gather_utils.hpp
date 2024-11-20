@@ -582,7 +582,8 @@ FORCE_INLINE std::pair<uint64_t, size_t> get_noc_addr_and_contiguous_pages_for_f
     const ttnn::ccl::Shape4D<uint32_t>& offset_worker_slice,
     const AddrGen& address_generator,
     const ttnn::ccl::Shape4D<uint32_t>& tensor_slice_shape) {
-    return get_noc_addr_and_contiguous_pages<TENSOR_LAYOUT, MEM_LAYOUT, AddrGen>(curr_page_idx, offset_into_worker_slice, offset_worker_slice, address_generator, tensor_slice_shape, 0);
+    return get_noc_addr_and_contiguous_pages<TENSOR_LAYOUT, MEM_LAYOUT, AddrGen>(
+        curr_page_idx, offset_into_worker_slice, offset_worker_slice, address_generator, tensor_slice_shape, 0);
 }
 
 namespace v2 {
