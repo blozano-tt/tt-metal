@@ -20,19 +20,20 @@
 
 #include "ttnn/cpp/ttnn/tensor/enum_types.hpp"
 #include <cstdint>
+#include <variant>
 
 ///////////////////////////////////////////////////
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr TensorMemoryLayout in0_tensor_layout = static_cast<TensorMemoryLayout>(get_compile_time_arg_val(0));
-constexpr BufferType in0_buffer_type = static_cast<BufferType>(get_compile_time_arg_val(1));
-constexpr Layout in0_page_layout = static_cast<Layout>(get_compile_time_arg_val(2));
-constexpr uint32_t in0_cb_id = get_compile_time_arg_val(3);
-constexpr TensorMemoryLayout in1_tensor_layout = static_cast<TensorMemoryLayout>(get_compile_time_arg_val(4));
-constexpr BufferType in1_buffer_type = static_cast<BufferType>(get_compile_time_arg_val(5));
-constexpr Layout in1_page_layout = static_cast<Layout>(get_compile_time_arg_val(6));
-constexpr uint32_t in1_cb_id = get_compile_time_arg_val(7);
+constexpr TensorMemoryLayout tensor0_layout = static_cast<TensorMemoryLayout>(get_compile_time_arg_val(0));
+constexpr BufferType buffer0_type = static_cast<BufferType>(get_compile_time_arg_val(1));
+constexpr Layout tensor0_page_layout = static_cast<Layout>(get_compile_time_arg_val(2));
+constexpr uint32_t cb0_id = get_compile_time_arg_val(3);
+constexpr TensorMemoryLayout tensor1_layout = static_cast<TensorMemoryLayout>(get_compile_time_arg_val(4));
+constexpr BufferType buffer1_type = static_cast<BufferType>(get_compile_time_arg_val(5));
+constexpr Layout tensor1_page_layout = static_cast<Layout>(get_compile_time_arg_val(6));
+constexpr uint32_t cb1_id = get_compile_time_arg_val(7);
 
 struct sharded_addrgen_fields {
     bool is_sharded = false;
@@ -90,7 +91,7 @@ constexpr sharded_addrgen_fields in1_sharded_addrgen_fields = {0, 0, 0, 0, 0, 0,
 
 
 template <tt::tt_metal::TensorMemoryLayout tensor_layout, tt::tt_metal::BufferType buffer_type, tt::tt_metal::Layout page_layout>
-auto build_source_address_generator(std::size_t &arg_idx, address_t tensor_address, std::size_t page_size, sharded_addrgen_fields const& tensor_sharded_addrgen_fields, uint32_t cb_id_in) -> typename source_tensor_addrgen<tensor_layout, buffer_type, page_layout>::type {
+FORCE_INLINE auto build_source_address_generator(std::size_t &arg_idx, address_t tensor_address, std::size_t page_size, sharded_addrgen_fields const& tensor_sharded_addrgen_fields, uint32_t cb_id_in) -> typename source_tensor_addrgen<tensor_layout, buffer_type, page_layout>::type {
     constexpr bool is_sharded = is_sharded_tensor_layout(tensor_layout);
     constexpr bool is_interleaved = tensor_layout == tt::tt_metal::TensorMemoryLayout::INTERLEAVED;
     constexpr bool is_tile_page_layout = page_layout == tt::tt_metal::Layout::TILE;
@@ -141,18 +142,25 @@ auto build_source_address_generator(std::size_t &arg_idx, address_t tensor_addre
     }
 }
 
+// TODO: rename to tensor IO command context
 struct wrapped_worker_slice_read_context {
     shape_t valid_worker_slice_shape;
     shape_t worker_start_offset_global;
     shape_t global_offset;
-    uint32_t curr_tile_id;
+    uint32_t curr_tile_id = 0;
+    uint32_t offset_into_worker_slice = 0;
+    uint32_t current_page_offset_in_packet = 0;
 };
-using cmd_specific_context = std::variant<wrapped_worker_slice_read_context>;
+// using cmd_specific_context = std::variant<wrapped_worker_slice_read_context>;
+union cmd_specific_context {
+    wrapped_worker_slice_read_context wrapped_worker_slice_read_ctx;
+    cmd_specific_context(){}
+};
 
 template <typename Addrgen>
-struct command_context final {
-    command_context(
-        ttnn::ccl::cmd::CclCommandTensor &command_tensor,
+struct command_context_t final {
+    FORCE_INLINE command_context_t(
+        // ttnn::ccl::cmd::CclCommandTensor &&command_tensor,
         Addrgen &addrgen,
         size_t num_commands,
         size_t start_arg_idx,
@@ -160,7 +168,7 @@ struct command_context final {
         size_t local_l1_scratch_buffer_address,
         size_t page_size,
         size_t packet_size_in_pages) :
-        command_tensor(command_tensor),
+        // command_tensor(std::move(command_tensor)),
         tensor_addrgen(addrgen),
         num_commands(num_commands),
         arg_idx(start_arg_idx),
@@ -183,28 +191,37 @@ struct command_context final {
     bool populated = false;
     cmd_specific_context cmd_specific_ctx;
 
-    bool is_complete() const {
+    FORCE_INLINE bool is_complete() const {
         return command_idx >= num_commands;
     }
-    void complete_current_command() {
+
+    FORCE_INLINE void complete_current_command() {
         command_idx++;
     }
-    bool current_command_active() const {
+
+    FORCE_INLINE bool current_command_active() const {
         return populated;
     }
 
-    void fetch_next_command() {
+    FORCE_INLINE void fetch_next_command() {
         populated = true;
         current_cmd_header = ttnn::ccl::cmd::update_command_tensor(arg_idx, command_tensor);
+        // TODO: based on command category/class, some of this setup could be shared
         switch (current_cmd_header.code) {
-            case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM:
-                cmd_specific_ctx = wrapped_worker_slice_read_context{
-                    valid_worker_slice_shape;
-    shape_t worker_start_offset_global;
-    shape_t global_offset;
-    uint32_t curr_tile_id
+            case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM: {
+                shape_t valid_worker_slice_shape = build_wrapped_row_tensor_slice(command_tensor.worker_pages_per_slice); // Parametrizable by ct arg
+
+                shape_t const& worker_start_offset_global = worker_wrapped_offset_to_coord(command_tensor.tensor_slice_shape, command_tensor.worker_start_offset_in_slice);
+                shape_t const& global_offset = command_tensor.tensor_slice_offset + worker_start_offset_global;
+
+                size_t curr_tile_id = get_flat_index_from_shape(command_tensor.tensor_shape, global_offset);
+                cmd_specific_ctx.wrapped_worker_slice_read_ctx = wrapped_worker_slice_read_context{
+                    valid_worker_slice_shape,
+                    worker_start_offset_global,
+                    global_offset,
+                    curr_tile_id
                 };
-                break;
+            } break;
             default:
                 ASSERT(false);
         }
@@ -212,17 +229,101 @@ struct command_context final {
 };
 
 
-template <typename Addrgen>
-void try_advance_read_tensor_to_cb(command_context<Addrgen> &cmd_ctx) {
+template <tt::tt_metal::TensorMemoryLayout TENSOR_LAYOUT, tt::tt_metal::Layout MEM_LAYOUT,typename Addrgen>
+FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_ctx) {
+    // TODO: future generic implementation:
+    // if (!input_ready_check_non_blocking()) // templatized or function ptr arg
+    //    return
+    // if (!output_ready_check_non_blocking()) // templatized or function ptr arg
+    //     return
+    //
+    // move_tensor_data();
+    // notify_output_of_new_data(); // e.g. could be cb_pop_front, notify EDM
+    //
+
     if (!cb_pages_reservable_at_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages)) {
         return;
     }
 
-    auto &cmd_specific_ctx = std::get<wrapped_worker_slice_read_context>(cmd_ctx.cmd_specific_ctx);
+    wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;//std::get<wrapped_worker_slice_read_context>(cmd_ctx.cmd_specific_ctx);
+    // wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx;//std::get<wrapped_worker_slice_read_context>(cmd_ctx.cmd_specific_ctx);
 
+    size_t contig_pages_advanced = 1;
     cb_reserve_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
+    uint32_t l1_read_addr = get_read_ptr(cmd_ctx.cb_id);
+    for (size_t i = 0; i < cmd_ctx.packet_size_in_pages; i += contig_pages_advanced) {
 
-    uint32_t n_pages = std::min(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - p);
+        uint32_t n_pages = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.current_page_offset_in_packet);
+        ASSERT(command_tensor.worker_start_offset_in_slice.w == 0);
+        ASSERT(command_tensor.worker_start_offset_in_slice.z == 0);
+        ASSERT(valid_worker_slice_shape.w == 1);
+        ASSERT(valid_worker_slice_shape.z == 1);
+        ASSERT(command_tensor.tensor_shape.w == 1);
+        ASSERT(command_tensor.tensor_shape.z == 1);
+        ASSERT(command_tensor.tensor_slice_shape.w == 1);
+        ASSERT(command_tensor.tensor_slice_shape.z == 1);
+
+        auto const [noc_addr, contig_pages_] = get_noc_addr_and_contiguous_pages<TENSOR_LAYOUT, MEM_LAYOUT>(
+            cmd_specific_ctx.curr_tile_id,
+            cmd_specific_ctx.offset_into_worker_slice,
+            cmd_ctx.command_tensor.worker_start_offset_in_slice,
+            cmd_ctx.tensor_addrgen,
+            cmd_ctx.command_tensor.tensor_slice_shape);
+
+        bool last_page_of_worker = false;  // unused - TODO: remove
+
+        {
+            contig_pages_advanced = std::min<int32_t>(cmd_ctx.packet_size_in_pages - i, std::min<int32_t>(contig_pages_, contig_pages_));
+            noc_async_read(l1_read_addr, noc_addr, cmd_ctx.page_size * contig_pages_advanced);
+        }
+        l1_read_addr += cmd_ctx.page_size * contig_pages_advanced;
+
+        ttnn::ccl::v2::advance_worker_global_page(
+            cmd_specific_ctx.curr_tile_id, // Updated internally
+            cmd_specific_ctx.offset_into_worker_slice,
+            cmd_ctx.command_tensor.worker_start_offset_in_slice,
+            cmd_specific_ctx.valid_worker_slice_shape,
+            cmd_ctx.command_tensor.tensor_slice_shape,
+            cmd_ctx.command_tensor.tensor_shape,
+            contig_pages_advanced,
+            last_page_of_worker
+        );
+    }
+
+    cmd_specific_ctx.current_page_offset_in_packet = 0;
+
+    noc_async_read_barrier();
+    // TODO: Move to tagged reads so we don't need to block here
+    cb_push_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
+}
+
+
+
+
+template <tt::tt_metal::TensorMemoryLayout TENSOR_LAYOUT, tt::tt_metal::Layout MEM_LAYOUT,typename Addrgen>
+FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &cmd_ctx) {
+    // TODO: future generic implementation:
+    // if (!input_ready_check_non_blocking()) // templatized or function ptr arg
+    //    return
+    // if (!output_ready_check_non_blocking()) // templatized or function ptr arg
+    //     return
+    //
+    // move_tensor_data();
+    // notify_output_of_new_data(); // e.g. could be cb_pop_front, notify EDM
+    //
+
+
+    if (!cb_pages_available_at_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages)) {
+        return;
+    }
+
+    wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;//std::get<wrapped_worker_slice_read_context>(cmd_ctx.cmd_specific_ctx);
+    // wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx;//std::get<wrapped_worker_slice_read_context>(cmd_ctx.cmd_specific_ctx);
+
+    cb_wait_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
+
+    ASSERT(cmd_ctx.command_tensor.worker_pages_per_slice >= cmd_specific_ctx.current_page_offset_in_packet);
+    uint32_t n_pages = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.current_page_offset_in_packet);
     ASSERT(command_tensor.worker_start_offset_in_slice.w == 0);
     ASSERT(command_tensor.worker_start_offset_in_slice.z == 0);
     ASSERT(valid_worker_slice_shape.w == 1);
@@ -232,16 +333,15 @@ void try_advance_read_tensor_to_cb(command_context<Addrgen> &cmd_ctx) {
     ASSERT(command_tensor.tensor_slice_shape.w == 1);
     ASSERT(command_tensor.tensor_slice_shape.z == 1);
 
-    // DPRINT << "iter "<< p << " curr_tile_id: " << curr_tile_id << ENDL();
-
-    read_wrapped_chunk_from_output_tensor_to_address(
-        cmd_specific_ctx.cmd_curr_tile_id,
+    bool last_page_of_worker = false;  // unused - TODO: remove
+    v2::write_wrapped_chunk<TENSOR_LAYOUT, MEM_LAYOUT>(
+        cmd_specific_ctx.curr_tile_id,
         cmd_specific_ctx.offset_into_worker_slice,
-        ttnn::ccl::coord_t(cmd_ctx.command_tensor.worker_start_offset_in_slice.x, cmd_ctx.command_tensor.worker_start_offset_in_slice.y), // Offset into tensor slice
-        ttnn::ccl::coord_t(cmd_specific_ctx.valid_worker_slice_shape.x, cmd_specific_ctx.valid_worker_slice_shape.y),
+        cmd_ctx.command_tensor.worker_start_offset_in_slice,
+        cmd_specific_ctx.valid_worker_slice_shape,
         // In tiles for tile layout
-        ttnn::ccl::coord_t(cmd_ctx.command_tensor.tensor_shape.x, cmd_ctx.command_tensor.tensor_shape.y),
-        ttnn::ccl::coord_t(cmd_ctx.command_tensor.tensor_slice_shape.x, cmd_ctx.command_tensor.tensor_slice_shape.y),
+        cmd_ctx.command_tensor.tensor_shape,
+        cmd_ctx.command_tensor.tensor_slice_shape,
         cmd_ctx.local_l1_scratch_buffer_address,
         cmd_ctx.tensor_addrgen,
         n_pages,
@@ -249,14 +349,25 @@ void try_advance_read_tensor_to_cb(command_context<Addrgen> &cmd_ctx) {
         last_page_of_worker
     );
 
-    cb_push_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
+    // Advance through the "loop"
+    // cmd_specific_ctx.current_page_offset_in_packet += n_pages;
+    // if (cmd_specific_ctx.current_page_offset_in_packet == cmd_ctx.command_tensor.worker_pages_per_slice) {
+    cmd_specific_ctx.current_page_offset_in_packet = 0;
+    // }
+    noc_async_writes_flushed();
+
+    // TODO: Move to tagged reads so we don't need to block here
+    cb_pop_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
 }
 
-template <typename Addrgen>
-FORCE_INLINE void try_advance(command_context &cmd_ctx) {
+template <tt::tt_metal::TensorMemoryLayout TENSOR_LAYOUT, tt::tt_metal::Layout MEM_LAYOUT, typename Addrgen>
+FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
     switch (cmd_ctx.current_cmd_header.code) {
-        case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM:
-            try_advance_read_tensor_to_cb(cmd_ctx);
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM: // STREAM TENSOR TO CB
+            try_advance_read_tensor_to_cb<TENSOR_LAYOUT, MEM_LAYOUT>(cmd_ctx);
+            break;
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
+            try_advance_write_tensor_from_cb<TENSOR_LAYOUT, MEM_LAYOUT>(cmd_ctx);
             break;
         default:
             ASSERT(false);
@@ -276,120 +387,67 @@ void kernel_main() {
     ///////////////////////////////////////////////////
 
     // Load the input tensor spec
-    address_t tensor_address = get_arg_val<address_t>(arg_idx++);
-    size_t in0_num_commands = get_arg_val<address_t>(arg_idx++);
-    size_t in0_command_start_offset = get_arg_val<address_t>(arg_idx++);
-    size_t in1_num_commands = get_arg_val<address_t>(arg_idx++);
-    size_t in1_command_start_offset = get_arg_val<address_t>(arg_idx++);
+    address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
+    address_t tensor_address1 = get_arg_val<address_t>(arg_idx++);
+    size_t num_commands0 = get_arg_val<address_t>(arg_idx++);
+    size_t command0_start_offset = get_arg_val<address_t>(arg_idx++);
+    size_t num_commands1 = get_arg_val<address_t>(arg_idx++);
+    size_t command1_start_offset = get_arg_val<address_t>(arg_idx++);
 
     // Assuming whole page transmissions (which is the only mode we support at the moment)
     // -> however, wanted to call it out here to make it clear that we need to pull this
     //    out when we start enabling other modes
     const uint32_t packet_size_in_pages = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t in0_page_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t in1_page_size = get_arg_val<uint32_t>(arg_idx++);
-    auto in0_tensor_addrgen = build_source_address_generator<in0_tensor_layout, in0_buffer_type, in0_page_layout>(arg_idx, tensor_address, in0_page_size, in0_cb_id);
-    auto in1_tensor_addrgen = build_source_address_generator<in1_tensor_layout, in1_buffer_type, in1_page_layout>(arg_idx, tensor_address, in1_page_size, in1_cb_id);
-
-    ttnn::ccl::cmd::CclCommandTensor in0_command_tensor;
-    ttnn::ccl::cmd::CclCommandTensor in1_command_tensor;
+    const uint32_t tensor0_page_size = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t tensor1_page_size = get_arg_val<uint32_t>(arg_idx++);
+    auto tensor0_addrgen = build_source_address_generator<tensor0_layout, buffer0_type, tensor0_page_layout>(arg_idx, tensor_address0, tensor0_page_size, in0_sharded_addrgen_fields, cb0_id);
+    auto tensor1_addrgen = build_source_address_generator<tensor1_layout, buffer1_type, tensor1_page_layout>(arg_idx, tensor_address1, tensor1_page_size, in1_sharded_addrgen_fields, cb1_id);
 
     // Don't use CBs because there appears to be a bug if we have the same producer/consumer core to a given CB
     // Instead, open up the CB and use it as a raw scratch space6
-    const uint32_t in0_local_l1_scratch_buffer_address = get_write_ptr(in0_cb_id);
-    const uint32_t in1_local_l1_scratch_buffer_address = get_write_ptr(in1_cb_id);
+    const uint32_t local_l1_scratch_buffer_address0 = get_write_ptr(cb0_id);
+    const uint32_t local_l1_scratch_buffer_address1 = get_write_ptr(cb1_id);
 
-    // #ifdef DEBUG_PRINT_ENABLED
-    // DPRINT << "ccl_send_reader has " << (uint32_t)num_commands << " commands" << ENDL();
-    // #endif
+    #ifdef DEBUG_PRINT_ENABLED
+    DPRINT << "ccl_send_reader has " << (uint32_t)num_commands << " commands" << ENDL();
+    #endif
 
+    auto operand_0_cmd_ctx = command_context_t<decltype(tensor0_addrgen)>(
+        // std::move(command_tensor0),
+        tensor0_addrgen,
+        num_commands0,
+        command0_start_offset,
+        cb0_id,
+        local_l1_scratch_buffer_address0,
+        tensor0_page_size,
+        packet_size_in_pages);
 
-    std::array<command_context, 2> cmd_ctxs = {
-        {in0_command_tensor, in0_num_commands, in0_command_start_offset, in0_cb_id, in0_local_l1_scratch_buffer_address, in0_page_size, packet_size_in_pages, {}},
-        {in1_command_tensor, in1_num_commands, in1_command_start_offset, in1_cb_id, in1_local_l1_scratch_buffer_address, in1_page_size, packet_size_in_pages, {}}
-    };
-
-    while (!cmd_ctxs[0].is_complete() || !cmd_ctxs[1].is_complete()) {
-        for (auto &cmd_ctx : cmd_ctxs) {
-            if (!cmd_ctx.is_complete()) {
-                if (!cmd_ctx.current_command_active()) {
-                    cmd_ctx.fetch_next_command();
-                }
-                try_advance(cmd_ctx);
+    auto operand_1_cmd_ctx = command_context_t<decltype(tensor1_addrgen)>(
+        // std::move(command_tensor1),
+        tensor1_addrgen,
+        num_commands1,
+        command1_start_offset,
+        cb1_id,
+        local_l1_scratch_buffer_address1,
+        tensor1_page_size,
+        packet_size_in_pages);
+    bool stream0_done = false;
+    bool stream1_done = false;
+    while (!stream0_done || !stream1_done) {
+        stream0_done = operand_0_cmd_ctx.is_complete();
+        stream1_done = operand_1_cmd_ctx.is_complete();
+        if (!stream0_done) {
+            if (!operand_0_cmd_ctx.current_command_active()) {
+                operand_0_cmd_ctx.fetch_next_command();
             }
+            try_advance<tensor0_layout, tensor0_page_layout>(operand_0_cmd_ctx);
+        }
+        if (!stream1_done) {
+            if (!operand_1_cmd_ctx.current_command_active()) {
+                operand_1_cmd_ctx.fetch_next_command();
+            }
+            try_advance<tensor1_layout, tensor1_page_layout>(operand_1_cmd_ctx);
         }
     }
-
-    /*
-    for (std::size_t i = 0; i < in0_num_commands; ++i) {
-        // Generalized would be to get the command header info and then dispatch accordingly - if the command type is singular
-        //
-        std::size_t old_arg_idx = arg_idx;
-        ttnn::ccl::cmd::update_command_tensor(arg_idx, command_tensor);
-        std::size_t new_arg_idx = arg_idx;
-
-        {
-            // print_tensor_command(i, command_tensor);
-            ASSERT(command_tensor.worker_pages_per_slice > 0);
-
-            // CURRENTLY ONLY SUPPORTS WRAPPED TENSOR ITERATION COMMANDS
-            // Implemented really inefficiently for now - in the future we can do more efficient packing and also change
-            // the tensor read API to require the information in a more efficient way (less intermediate calculations)
-            // const shape_t tensor_slice_start_offset = ttnn::ccl::build_from_args<shape_t>(arg_idx); // Should be RT
-            shape_t valid_worker_slice_shape = build_wrapped_row_tensor_slice(command_tensor.worker_pages_per_slice); // Parametrizable by ct arg
-
-            shape_t const& worker_start_offset_global = worker_wrapped_offset_to_coord(command_tensor.tensor_slice_shape, command_tensor.worker_start_offset_in_slice);
-            shape_t const& global_offset = command_tensor.tensor_slice_offset + worker_start_offset_global;
-
-            uint32_t curr_tile_id = get_flat_index_from_shape(command_tensor.tensor_shape, global_offset);
-
-            // DPRINT << "valid_worker_slice_shape.w: " << valid_worker_slice_shape.w << ENDL();
-            // DPRINT << "valid_worker_slice_shape.z: " << valid_worker_slice_shape.z << ENDL();
-            // DPRINT << "valid_worker_slice_shape.y: " << valid_worker_slice_shape.y << ENDL();
-            // DPRINT << "valid_worker_slice_shape.x: " << valid_worker_slice_shape.x << ENDL();
-            // DPRINT << "global_offset.w: " << global_offset.w << ENDL();
-            // DPRINT << "global_offset.z: " << global_offset.z << ENDL();
-            // DPRINT << "global_offset.y: " << global_offset.y << ENDL();
-            // DPRINT << "global_offset.x: " << global_offset.x << ENDL();
-            // DPRINT << "curr_tile_id: " << curr_tile_id << ENDL();
-
-            uint32_t offset_into_worker_slice = 0;
-            bool last_page_of_worker = false;
-            for (uint32_t p = 0; p < command_tensor.worker_pages_per_slice; p += packet_size_in_pages) {
-                cb_reserve_back(cb_id, packet_size_in_pages);
-
-                uint32_t n_pages = std::min(packet_size_in_pages, command_tensor.worker_pages_per_slice - p);
-                ASSERT(command_tensor.worker_start_offset_in_slice.w == 0);
-                ASSERT(command_tensor.worker_start_offset_in_slice.z == 0);
-                ASSERT(valid_worker_slice_shape.w == 1);
-                ASSERT(valid_worker_slice_shape.z == 1);
-                ASSERT(command_tensor.tensor_shape.w == 1);
-                ASSERT(command_tensor.tensor_shape.z == 1);
-                ASSERT(command_tensor.tensor_slice_shape.w == 1);
-                ASSERT(command_tensor.tensor_slice_shape.z == 1);
-
-                // DPRINT << "iter "<< p << " curr_tile_id: " << curr_tile_id << ENDL();
-
-                read_wrapped_chunk_from_output_tensor_to_address(
-                    curr_tile_id,
-                    offset_into_worker_slice,
-                    ttnn::ccl::coord_t(command_tensor.worker_start_offset_in_slice.x, command_tensor.worker_start_offset_in_slice.y), // Offset into tensor slice
-                    ttnn::ccl::coord_t(valid_worker_slice_shape.x, valid_worker_slice_shape.y),
-                    // In tiles for tile layout
-                    ttnn::ccl::coord_t(command_tensor.tensor_shape.x, command_tensor.tensor_shape.y),
-                    ttnn::ccl::coord_t(command_tensor.tensor_slice_shape.x, command_tensor.tensor_slice_shape.y),
-                    local_l1_scratch_buffer_address,
-                    tensor_addrgen,
-                    n_pages,
-                    page_size,
-                    last_page_of_worker
-                );
-
-                cb_push_back(cb_id, packet_size_in_pages);
-            }
-        }
-    }
-    */
-    ////////////////////////////////////////////////////////////////////////////////////
 
 }

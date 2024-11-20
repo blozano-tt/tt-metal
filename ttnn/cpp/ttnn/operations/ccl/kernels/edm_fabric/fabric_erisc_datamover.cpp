@@ -460,7 +460,7 @@ PacketLocalForwardType get_packet_local_forward_type(const volatile tt::fabric::
 FORCE_INLINE bool can_forward_packet_completely(
     const volatile tt::fabric::PacketHeader &packet_header, tt::fabric::WorkerToFabricEdmSender &downstream_edm_interface) {
     auto forward_status = get_packet_local_forward_type(packet_header);
-    bool can_send = true;
+
     switch (forward_status) {
         case PACKET_FORWARD_INVALID: return false;
         case PACKET_FORWARD_LOCAL_ONLY: return true;

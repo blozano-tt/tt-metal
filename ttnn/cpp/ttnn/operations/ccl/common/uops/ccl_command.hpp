@@ -229,8 +229,10 @@ using full_tensor_command_arg_t = CclCommandArg<CclCommandArgCode::SET_FULL_TENS
 // Future commands are to be added and will enable
 // functionalilty such as synchronizing
 enum class CclCommandCode : uint8_t {
-    STREAM_TENSOR_TO_EDM = 0,
-    STREAM_EDM_TO_TENSOR,
+    STREAM_TENSOR_TO_EDM = 0, // TODO: rename uses of to the below
+    STREAM_TENSOR_TO_CB = 0,
+    STREAM_CB_TO_TENSOR = 1,
+    STREAM_EDM_TO_TENSOR, // TODO: rename uses of to the above
     INVALID
 };
 
@@ -240,7 +242,7 @@ struct CclCommandHeader {
     // For the time being we have a dedicated arg_count because we assume
     // we may save args/tensor info from previous command. Up to command sequence
     // generator to make sure any fields/args not explicitly listed are correct from prior command
-    uint8_t arg_count : 4 = 0;
+    uint8_t arg_count : 4;
     uint8_t reserved1;
     uint8_t reserved2;
 

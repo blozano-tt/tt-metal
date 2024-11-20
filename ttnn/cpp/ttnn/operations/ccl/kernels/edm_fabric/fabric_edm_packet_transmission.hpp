@@ -13,6 +13,9 @@
 // If the hop/distance counter equals to the below value, it indicates that it has
 // arrived at (atleast one of) the intended destination(s)
 static constexpr size_t DESTINATION_HOP_COUNT = 1;
+// TODO: make 0 and the associated field to num mcast destinations
+static constexpr size_t LAST_MCAST_DESTINATION = 1;
+
 
 void write_unicast_blocking(uint32_t local_address, uint64_t dest_address, uint32_t size_bytes) {
     noc_async_write(local_address, dest_address, size_bytes);
@@ -212,7 +215,7 @@ bool packet_must_be_forwarded_to_next_chip(volatile tt::fabric::PacketHeader con
             return packet_header.routing_fields.chip_unicast.distance_in_hops != DESTINATION_HOP_COUNT;
 
         case tt::fabric::ChipSendType::CHIP_MULTICAST:
-            return packet_header.routing_fields.chip_mcast.range_hops != 1;
+            return packet_header.routing_fields.chip_mcast.range_hops != LAST_MCAST_DESTINATION;
 
         default:
             ASSERT(false);

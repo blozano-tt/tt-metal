@@ -10,6 +10,7 @@
 #include <vector>
 #include <ranges>
 #include "ttnn/cpp/ttnn/operations/ccl/erisc_datamover_builder.hpp"
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "tt_metal/host_api.hpp"
 #include "ttnn/operation.hpp"
 
@@ -189,7 +190,7 @@ auto compute_evenly_split_sizes(size_t size, size_t num_slices) {
 //
 // Assumed that the tensor_slice shape is in terms of pages, not elements
 std::vector<CclCommandTensor> compute_page_aligned_slices(
-    LineTopology& topology, size_t num_workers, const Tensor& input_tensor, size_t split_dim) {
+    LineTopology const& topology, size_t num_workers, const Tensor& input_tensor, size_t split_dim) {
     std::vector<CclCommandTensor> tensor_slices;
 
     auto const& input_tensor_shape = input_tensor.get_shape();
@@ -337,7 +338,7 @@ std::vector<uint32_t> generate_read_command_kernel_rt_args(
 
     log_trace(tt::LogOp, "Generating {} ccl send commands", tensor_read_commands.size());
     // TODO: relocate this function to a commonly accessible location
-    emit_ccl_send_slice_sequence_commands(tensor_read_commands, args);
+    ttnn::ccl::worker_detail::emit_ccl_send_slice_sequence_commands(tensor_read_commands, args);
 
     log_trace(tt::LogOp, "Reduce Scatter Sender Worker has {} RT Args: {}", args.size(), args);
 

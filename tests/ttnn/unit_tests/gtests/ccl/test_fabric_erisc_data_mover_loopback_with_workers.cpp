@@ -3,10 +3,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <algorithm>
-#include <functional>
-#include <limits>
-#include <random>
 
 #include "device/tt_arch_types.h"
 #include "gtest/gtest.h"
@@ -24,6 +20,16 @@
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/erisc_datamover_builder.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/kernels/edm_fabric/fabric_edm_packet_header.hpp"
+
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
+#include "ttnn/operations/numpy/functions.hpp"
+#include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_command.hpp"
+#include "ttnn/cpp/ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
+
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <random>
 
 using namespace tt;
 using namespace tt::test_utils;
@@ -94,6 +100,34 @@ struct EthLinkBuilder {
     // size_t downstream_edm_buffer_index_semaphore_id;
 };
 
+template <typename CONTAINER_T>
+Correctness run_output_check(
+    CONTAINER_T const& inputs,
+    CONTAINER_T output_buffer) {
+    constexpr bool debug_mode = true;
+
+    log_info(tt::LogTest, "Checking outputs");
+    if (inputs.size() != output_buffer.size()) {
+        log_error(tt::LogTest, "Output size mismatch: expected {} got {}", inputs.size(), output_buffer.size());
+        return Correctness::Incorrect;
+    }
+    bool pass = std::ranges::equal(inputs, output_buffer);
+    if (not pass) {
+        log_error("Output mismatch");
+        if (debug_mode) {
+            std::size_t num_printed_mismatches = 0;
+            for (size_t i = 0; i < output_buffer.size() && num_printed_mismatches < 64; i++) {
+                if (output_buffer[i] != inputs[i]) {
+                    log_error("[{}]: expected {} got {}", i, inputs[i], output_buffer[i]);
+                    num_printed_mismatches++;
+                }
+            }
+            log_error("... (remaining mismatches omitted)");
+        }
+    }
+    return Correctness::Correct;
+};
+
 Correctness run_output_check(
     std::vector<uint32_t> const& all_zeros,
     std::vector<uint32_t> const& inputs,
@@ -102,26 +136,7 @@ Correctness run_output_check(
     std::vector<uint32_t> readback_data_vec(all_zeros.size(), 0);  // init to 0 data for easier debug
 
     tt_metal::detail::ReadFromBuffer(output_buffer, readback_data_vec);
-    log_info(tt::LogTest, "Checking outputs");
-    if (readback_data_vec.size() != inputs.size()) {
-        log_error(tt::LogTest, "Output size mismatch: expected {} got {}", inputs.size(), readback_data_vec.size());
-        return Correctness::Incorrect;
-    }
-    bool pass = (readback_data_vec == inputs);
-    if (not pass) {
-        log_error("Output mismatch");
-        if (debug_mode) {
-            std::size_t num_printed_mismatches = 0;
-            for (size_t i = 0; i < readback_data_vec.size() && num_printed_mismatches < 64; i++) {
-                if (readback_data_vec[i] != inputs[i]) {
-                    log_error("[{}]: expected {} got {}", i, inputs[i], readback_data_vec[i]);
-                    num_printed_mismatches++;
-                }
-            }
-            log_error("... (remaining mismatches omitted)");
-        }
-    }
-    return Correctness::Correct;
+    return run_output_check(inputs, readback_data_vec);
 };
 
 void run_programs(std::vector<Program>& programs, std::vector<Device*> const& devices) {
@@ -454,6 +469,243 @@ bool RunLoopbackTest(
     return pass;
 }
 
+void generate_multi_input_test_worker_reader_kernel(
+    Program& program,
+    size_t first_cb_index,
+    size_t second_cb_index,
+    Tensor const& tensor0,
+    Tensor const& tensor1,
+    Device* device,
+    uint32_t page_size,
+    CoreCoord const& worker_core,
+    uint32_t num_pages_per_edm_buffer,
+    ttnn::ccl::v2::TensorSlice const& in0_command_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& in1_command_tensor_slice,
+    ttnn::ccl::cmd::CclCommandCode command_type,
+    DataMovementConfig datamovement_kernel_config
+
+    ) {
+
+    // CT ARGS
+    std::vector<uint32_t> sender_worker_reader_compile_args = {
+        static_cast<uint32_t>(tensor0.buffer()->buffer_layout()), // TODO: refactor out to generate_tensor_ct_args
+        static_cast<uint32_t>(tensor0.buffer()->buffer_type()),
+        static_cast<uint32_t>(tensor0.layout()),
+        first_cb_index,
+        static_cast<uint32_t>(tensor1.buffer()->buffer_layout()),
+        static_cast<uint32_t>(tensor1.buffer()->buffer_type()),
+        static_cast<uint32_t>(tensor1.layout()),
+        second_cb_index
+    };
+    std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor0), std::back_inserter(sender_worker_reader_compile_args));
+    std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor1), std::back_inserter(sender_worker_reader_compile_args));
+
+    datamovement_kernel_config.compile_args = sender_worker_reader_compile_args;
+
+    // RT ARGS
+    auto input_tensor_0_read_command_slices = std::vector<ttnn::ccl::v2::TensorSlice>{in0_command_tensor_slice};
+    auto input_tensor_1_read_command_slices = std::vector<ttnn::ccl::v2::TensorSlice>{in1_command_tensor_slice};
+    std::vector<uint32_t> sender_worker_reader_runtime_args{
+        tensor0.buffer()->address(),
+        tensor1.buffer()->address(),
+        input_tensor_0_read_command_slices.size()
+    };
+    size_t in0_command_start_offset_field_index = sender_worker_reader_compile_args.size();
+    std::ranges::copy(std::vector<uint32_t>{
+        0, // in0_command_start_offset
+        input_tensor_1_read_command_slices.size(), // in1_num_commands
+    }, std::back_inserter(sender_worker_reader_compile_args));
+    size_t in1_command_start_offset_field_index = sender_worker_reader_compile_args.size();
+    std::ranges::copy(std::vector<uint32_t>{
+        num_pages_per_edm_buffer,
+        page_size, // in0
+        page_size, // in1
+    }, std::back_inserter(sender_worker_reader_compile_args));
+
+    auto const& addr_gen0_rt_args = ttnn::ccl::emit_address_generator_runtime_args(device, tensor0);
+    auto const& addr_gen1_rt_args = ttnn::ccl::emit_address_generator_runtime_args(device, tensor1);
+    std::ranges::copy(addr_gen0_rt_args, std::back_inserter(sender_worker_reader_runtime_args));
+    std::ranges::copy(addr_gen1_rt_args, std::back_inserter(sender_worker_reader_runtime_args));
+
+    sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
+    sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
+
+    switch (command_type) {
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB:
+            ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args);
+            ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args);
+
+        break;
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
+            ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args);
+            ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args);
+        break;
+
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_EDM_TO_TENSOR:
+        case ttnn::ccl::cmd::CclCommandCode::INVALID:
+        default:
+            TT_ASSERT(false);
+    };
+
+    log_trace(tt::LogTest, "\tSenderReader CT Args");
+    for (auto const& arg : sender_worker_reader_compile_args) {
+        log_trace(tt::LogTest, "\t\t{}", arg);
+    }
+    log_trace(tt::LogTest, "\tSenderReader RT Args");
+    for (auto const& arg : sender_worker_reader_runtime_args) {
+        log_trace(tt::LogTest, "\t\t{}", arg);
+    }
+
+    auto sender_worker_reader_kernel = tt_metal::CreateKernel(
+    program,
+    "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",
+    worker_core,
+    datamovement_kernel_config);
+
+    tt_metal::SetRuntimeArgs(program, sender_worker_reader_kernel, worker_core, sender_worker_reader_runtime_args);
+}
+
+void generate_multi_input_test_worker_kernels_for_local_tensor_write(
+    Program& program,
+    Device* device,
+    Tensor const& input_tensor0,
+    Tensor const& input_tensor1,
+    Tensor const& output_tensor0,
+    Tensor const& output_tensor1,
+    size_t first_cb_index,
+    size_t second_cb_index,
+    CoreCoord const& worker_core,
+    uint32_t page_plus_header_size,
+    uint32_t num_pages_per_edm_buffer,
+    ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out1_tensor_slice) {
+
+    // Just want a dummy DF
+    tt::DataFormat df = (page_plus_header_size - PACKET_HEADER_SIZE_BYTES) == 1024   ? tt::DataFormat::Bfp8
+                        : (page_plus_header_size - PACKET_HEADER_SIZE_BYTES) == 2048 ? tt::DataFormat::Float16
+                                                                                     : tt::DataFormat::Float32;
+    tt_metal::CircularBufferConfig cb_src0_config =
+        tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{first_cb_index, df}})
+            .set_page_size(first_cb_index, page_plus_header_size);
+    CBHandle cb0 = CreateCircularBuffer(program, worker_core, cb_src0_config);
+    tt_metal::CircularBufferConfig cb_src1_config =
+        tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{second_cb_index, df}})
+            .set_page_size(second_cb_index, page_plus_header_size);
+    CBHandle cb1 = CreateCircularBuffer(program, worker_core, cb_src1_config);
+
+    generate_multi_input_test_worker_reader_kernel(
+        program,
+        first_cb_index,
+        second_cb_index,
+        input_tensor0,
+        input_tensor1,
+        device,
+        page_plus_header_size - PACKET_HEADER_SIZE_BYTES,
+        worker_core,
+        num_pages_per_edm_buffer,
+        in0_tensor_slice,
+        in1_tensor_slice,
+        ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB,
+        tt_metal::DataMovementConfig{
+        .processor = tt_metal::DataMovementProcessor::RISCV_0,
+        .noc = tt_metal::NOC::RISCV_0_default});
+
+    generate_multi_input_test_worker_reader_kernel(
+        program,
+        first_cb_index,
+        second_cb_index,
+        output_tensor0,
+        output_tensor1,
+        device,
+        page_plus_header_size - PACKET_HEADER_SIZE_BYTES,
+        worker_core,
+        num_pages_per_edm_buffer,
+        out0_tensor_slice,
+        out1_tensor_slice,
+        ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR,
+        tt_metal::DataMovementConfig{
+            .processor = tt_metal::DataMovementProcessor::RISCV_1,
+            .noc = tt_metal::NOC::RISCV_1_default});
+}
+
+bool RunLocalTestWithMultiInputReaders(
+    tt_metal::Device* device,
+
+    Tensor &input_tensor0,
+    Tensor &input_tensor1,
+    Tensor &output_tensor0,
+    Tensor &output_tensor1,
+
+    ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out1_tensor_slice,
+
+    const uint32_t page_size) {
+    std::size_t page_plus_header_size = page_size + sizeof(tt::fabric::PacketHeader);
+
+    auto programs = std::vector<Program>(1);
+    auto first_cb_index = tt::CB::c_in0;
+    auto second_cb_index = tt::CB::c_in1;
+
+    auto input_tensor0_device = input_tensor0.to(device);
+    auto input_tensor1_device = input_tensor1.to(device);
+    auto output_tensor0_device = output_tensor0.to(device);
+    auto output_tensor1_device = output_tensor1.to(device);
+
+    ////////////////////////////////////////////////////////////////////////////
+    // Build Workers
+    ////////////////////////////////////////////////////////////////////////////
+    auto const& worker_core = CoreCoord(0, 0);
+
+    const size_t num_pages_per_edm_buffer = 2;
+
+    generate_multi_input_test_worker_kernels_for_local_tensor_write(
+        programs.at(0),
+        device,
+        input_tensor0_device,
+        input_tensor1_device,
+        output_tensor0_device,
+        output_tensor1_device,
+        first_cb_index,
+        second_cb_index,
+        worker_core,
+        page_plus_header_size,
+        num_pages_per_edm_buffer,
+        in0_tensor_slice,
+        in1_tensor_slice,
+        out0_tensor_slice,
+        out1_tensor_slice);
+
+
+    ////////////////////////////////////////////////////////////////////////////
+    //                      Compile and Execute Application
+    ////////////////////////////////////////////////////////////////////////////
+    run_programs({programs}, {device});
+    log_info(tt::LogTest, "Reading back outputs");
+
+    bool pass = true;
+    constexpr bool enable_check = true;
+    if constexpr (enable_check) {
+        auto output0_cpu = output_tensor0.cpu();
+        auto output1_cpu = output_tensor1.cpu();
+
+        auto in0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(input_tensor0);
+        auto in1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(input_tensor1);
+        auto out0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(output0_cpu);
+        auto out1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(output1_cpu);
+        pass &= run_output_check(in0_tensor_data, out0_tensor_data) == Correctness::Correct;
+        pass &= run_output_check(in1_tensor_data, out1_tensor_data) == Correctness::Correct;
+    }
+
+    // Tensor(const Storage storage, const ttnn::Shape shape, DataType::UINT32, Layout layout, const std::optional<Tile>& tile = std::nullopt)
+
+    return pass;
+}
+
+
 bool RunLineFabricTest(
     std::vector<tt_metal::Device*> devices,
 
@@ -706,6 +958,38 @@ int TestLoopbackEntrypoint(
     return success ? 0 : -1;
 }
 
+void TestMultiInputReaderKernel(
+    Tensor &input_tensor0,
+    Tensor &input_tensor1,
+    Tensor &output_tensor0,
+    Tensor &output_tensor1,
+
+    ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out0_tensor_slice,
+    ttnn::ccl::v2::TensorSlice const& out1_tensor_slice,
+
+    const uint32_t page_size
+) {
+    T3000TestDevice test_fixture;
+    const auto& device_0 = test_fixture.devices_.at(0);
+
+    RunLocalTestWithMultiInputReaders(
+        device_0,
+
+        input_tensor0,
+        input_tensor1,
+        output_tensor0,
+        output_tensor1,
+
+        in0_tensor_slice,
+        in1_tensor_slice,
+        out0_tensor_slice,
+        out1_tensor_slice,
+
+        page_size);
+}
+
 ////////////////////////////////////////////////////////////////////
 ///  MESSAGE COUNT TERMINATION MODE
 ////////////////////////////////////////////////////////////////////
@@ -789,6 +1073,55 @@ TEST(WorkerFabricEdmDatapath, DISABLED_LineFabricMcast_ManyMessages_SingleSource
         mcast_first_chip, mcast_last_chip, page_size, num_pages_total, src_is_dram, dest_is_dram);
 
     ASSERT_EQ(result, 0);
+}
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback) {
+
+    ttnn::Shape tensor_shape = {1, 1, 32, 32};
+    auto logical_shape = tensor_shape.logical_shape();
+    auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1);
+    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, Layout::TILE);
+    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, Layout::TILE);
+
+    size_t page_size = 2048;
+
+    ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = {1, 1, 1, 1};
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = {1, 1, 1, 1};
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = {1, 1, 1, 1};
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
+
+    ttnn::ccl::v2::TensorSlice tensor_slice{
+        // using ords_t = Shape4D<uint32_t>;
+        tensor_shape_in_pages,
+        tensor_slice_shape_in_pages,
+        tensor_slice_offset,
+        worker_slice_shape,
+        worker_slice_offset
+    };
+
+
+    auto const in0_tensor_slice = tensor_slice;
+    auto const in1_tensor_slice = tensor_slice;
+    auto const out0_tensor_slice = tensor_slice;
+    auto const out1_tensor_slice = tensor_slice;
+
+    TestMultiInputReaderKernel(
+        input_tensor0,
+        input_tensor1,
+        output_tensor0,
+        output_tensor1,
+
+        in0_tensor_slice,
+        in1_tensor_slice,
+        out0_tensor_slice,
+        out1_tensor_slice,
+
+        page_size
+    );
+
 }
 
 // EnablePersistentKernelCache

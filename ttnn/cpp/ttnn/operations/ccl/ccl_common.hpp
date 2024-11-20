@@ -252,7 +252,18 @@ struct LegacyCclTensorSlicer {
     bool is_sharded;
 };
 
+namespace v2 {
+    struct TensorSlice {
+        using ords_t = Shape4D<uint32_t>;
+        ords_t tensor_shape;
+        ords_t tensor_slice_shape;
+        ords_t tensor_slice_offset;
+        ords_t worker_slice_shape;
+        ords_t worker_slice_offset;
+    };
+}
 
+inline namespace v1 {
 struct TensorSlice {
     using ords_t = tt_xy_pair;
     ords_t tensor_shape;
@@ -261,6 +272,7 @@ struct TensorSlice {
     ords_t worker_slice_shape;
     ords_t worker_slice_offset;
     std::size_t dim;
+};
 };
 
 // Workers iterate over tensor slices in a sequence along a
