@@ -251,7 +251,7 @@ struct WidthShardedAddressGenerator {
      * iterating through the tensor in a row-major order.
      */
     test_shard_location_t get_page_location(std::uint32_t global_page_id) const {
-        auto const& result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
+        auto const result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
         return test_shard_location_t{result.core_location, result.page_offset};
     }
 
@@ -375,7 +375,7 @@ struct HeightShardedAddressGenerator {
      * iterating through the tensor in a row-major order.
      */
     test_shard_location_t get_page_location(std::uint32_t global_page_id) const {
-        auto const& result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
+        auto const result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
         return test_shard_location_t{result.core_location, result.page_offset};
     }
 
@@ -507,7 +507,7 @@ struct BlockShardedAddressGenerator {
      * iterating through the tensor in a row-major order.
      */
     test_shard_location_t get_page_location(std::uint32_t global_page_id) const {
-        auto const& result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
+        auto const result = get_page_location_with_contiguous_pages_in_row_in_bank(global_page_id);
         return test_shard_location_t{result.core_location, result.page_offset};
     }
 

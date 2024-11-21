@@ -612,11 +612,11 @@ FORCE_INLINE void write_wrapped_chunk(
         if constexpr (MEM_LAYOUT == tt::tt_metal::Layout::ROW_MAJOR) {
             if constexpr (TENSOR_LAYOUT == tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
                 uint64_t dst_noc_addr = get_noc_addr(curr_page_idx, d);
+                DPRINT << "\tnoc_async_write_row_major_interleaved @ page " << curr_page_idx << " noc_addr: " << dst_noc_addr << "\n";
                 noc_async_write(l1_read_addr, dst_noc_addr, page_size);
                 ASSERT(false);  // unimplemented
             } else {
                 ASSERT(false);  // unimplemented
-
             }
         } else if constexpr (MEM_LAYOUT == tt::tt_metal::Layout::TILE) {
             if constexpr (TENSOR_LAYOUT == tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
@@ -632,19 +632,19 @@ FORCE_INLINE void write_wrapped_chunk(
 
                 contig_pages = std::min<int32_t>(num_pages - i, std::min<int32_t>(contig_pages_, contig_edge_of_tensor_slice));
                 uint64_t dst_noc_addr = get_noc_addr(static_cast<uint32_t>(noc_yx.noc_x), noc_yx.noc_y, d.bank_base_address + (page_offset * d.page_size) + 0);
+                DPRINT << "\tnoc_async_write @ src_addr " << (uint32_t)l1_read_addr << " noc_addr: " << (uint64_t)dst_noc_addr << "\n";
                 noc_async_write(l1_read_addr, dst_noc_addr, page_size * contig_pages);
             }
         }
         // Update the curr_page_idx based on how the worker chunks + tensor slice is laid out in global tensor
-        ttnn::ccl::v2::advance_worker_global_page(
+        bool end_of_worker_slice_row = ttnn::ccl::v2::advance_worker_global_page(
             curr_page_idx, // Updated internally
             offset_into_worker_slice,
             offset_worker_slice,
             worker_slice_shape,
             tensor_slice_shape,
             tensor_shape,
-            contig_pages,
-            last_page_of_worker
+            contig_pages
         );
 
         l1_read_addr += page_size * contig_pages;

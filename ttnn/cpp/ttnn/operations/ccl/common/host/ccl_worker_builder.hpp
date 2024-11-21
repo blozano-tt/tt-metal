@@ -29,6 +29,14 @@ class SenderWorkerAdapterSpec;
 
 namespace worker_detail {
 
+Shape4D<uint32_t> to_4d_shape(Shape4D<uint32_t> const& shape);
+Shape4D<uint32_t> to_4d_offset(Shape4D<uint32_t> const& offset);
+size_t get_volume(Shape4D<uint32_t> const& shape);
+
+Shape4D<uint32_t> to_4d_shape(tt_xy_pair const& shape);
+Shape4D<uint32_t> to_4d_offset(tt_xy_pair const& offset);
+size_t get_volume(tt_xy_pair const& shape);
+
 void generate_ccl_slice_sequence_commands(std::vector<TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out);
 void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out);
 void emit_ccl_send_slice_sequence_commands(std::vector<v1::TensorSlice> const& slices, std::vector<uint32_t>& args_out);

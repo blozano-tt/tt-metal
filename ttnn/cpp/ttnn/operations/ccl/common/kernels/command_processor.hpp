@@ -78,6 +78,20 @@ FORCE_INLINE std::size_t get_flat_index_from_shape(const Shape4D<uint32_t> &shap
     return offset;
 }
 
+namespace v2 {
+    /*
+    * Convert a flattened worker offset coord value (assumed 0,0,0, worker offset in pages into tensor slice)
+    * into a 4D coordinate value
+    */
+    FORCE_INLINE  shape_t worker_wrapped_offset_to_coord(shape_t const& slice_shape, shape_t const& worker_slice_offset) {
+        static_assert(sizeof(coord_t) == 2 * sizeof(uint32_t), "worker_wrapped_offset_to_coord not updated to work with 4d shape");
+        auto const y = worker_slice_offset.x / slice_shape.x;
+        return shape_t(0, 0, y, worker_slice_offset.x - (y * slice_shape.x));
+    }
+
+
+}
+
 
 template <TensorMemoryLayout tensor_layout, tt::tt_metal::BufferType buffer_type, tt::tt_metal::Layout page_layout>
 struct source_tensor_addrgen {

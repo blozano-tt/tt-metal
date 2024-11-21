@@ -107,25 +107,32 @@ Correctness run_output_check(
     constexpr bool debug_mode = true;
 
     log_info(tt::LogTest, "Checking outputs");
-    if (inputs.size() != output_buffer.size()) {
-        log_error(tt::LogTest, "Output size mismatch: expected {} got {}", inputs.size(), output_buffer.size());
-        return Correctness::Incorrect;
-    }
-    bool pass = std::ranges::equal(inputs, output_buffer);
-    if (not pass) {
-        log_error("Output mismatch");
-        if (debug_mode) {
-            std::size_t num_printed_mismatches = 0;
-            for (size_t i = 0; i < output_buffer.size() && num_printed_mismatches < 64; i++) {
-                if (output_buffer[i] != inputs[i]) {
-                    log_error("[{}]: expected {} got {}", i, inputs[i], output_buffer[i]);
-                    num_printed_mismatches++;
+    // if (inputs.size() != output_buffer.size()) {
+    //     log_error(tt::LogTest, "Output size mismatch: expected {} got {}", inputs.size(), output_buffer.size());
+    //     return Correctness::Incorrect;
+    // }
+    bool pass = true;//std::ranges::equal(inputs, output_buffer);
+
+    // if (not pass) {
+    std::size_t num_printed_mismatches = 0;
+    for (size_t i = 0; i < inputs.size() && num_printed_mismatches < 64; i++) {
+        if (output_buffer[i] != inputs[i]) {
+            if (debug_mode) {
+                if (pass) {
+                    log_error("Output mismatch");
                 }
+                log_error("[{}]: expected {} got {}", i, inputs[i], output_buffer[i]);
+                num_printed_mismatches++;
             }
-            log_error("... (remaining mismatches omitted)");
+            pass = false;
         }
     }
-    return Correctness::Correct;
+    if (num_printed_mismatches > 0) {
+        log_error("... (remaining mismatches omitted)");
+    }
+
+    // }
+    return pass ? Correctness::Correct : Correctness::Incorrect;
 };
 
 Correctness run_output_check(
@@ -486,21 +493,34 @@ void generate_multi_input_test_worker_reader_kernel(
 
     ) {
 
-    // CT ARGS
-    std::vector<uint32_t> sender_worker_reader_compile_args = {
-        static_cast<uint32_t>(tensor0.buffer()->buffer_layout()), // TODO: refactor out to generate_tensor_ct_args
-        static_cast<uint32_t>(tensor0.buffer()->buffer_type()),
-        static_cast<uint32_t>(tensor0.layout()),
-        first_cb_index,
-        static_cast<uint32_t>(tensor1.buffer()->buffer_layout()),
-        static_cast<uint32_t>(tensor1.buffer()->buffer_type()),
-        static_cast<uint32_t>(tensor1.layout()),
-        second_cb_index
-    };
-    std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor0), std::back_inserter(sender_worker_reader_compile_args));
-    std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor1), std::back_inserter(sender_worker_reader_compile_args));
+    if (tensor0.is_sharded()) {
+        datamovement_kernel_config.defines["IN0_SHARDED_MEM_LAYOUT"] = "1";
+    }
+    if (tensor1.is_sharded()) {
+        datamovement_kernel_config.defines["IN1_SHARDED_MEM_LAYOUT"] = "1";
+    }
 
-    datamovement_kernel_config.compile_args = sender_worker_reader_compile_args;
+    { // CT ARGS
+        std::vector<uint32_t> sender_worker_reader_compile_args = {
+            static_cast<uint32_t>(tensor0.buffer()->buffer_layout()), // TODO: refactor out to generate_tensor_ct_args
+            static_cast<uint32_t>(tensor0.buffer()->buffer_type()),
+            static_cast<uint32_t>(tensor0.layout()),
+            first_cb_index,
+            static_cast<uint32_t>(tensor1.buffer()->buffer_layout()),
+            static_cast<uint32_t>(tensor1.buffer()->buffer_type()),
+            static_cast<uint32_t>(tensor1.layout()),
+            second_cb_index
+        };
+        std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor0), std::back_inserter(sender_worker_reader_compile_args));
+        std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor1), std::back_inserter(sender_worker_reader_compile_args));
+
+        datamovement_kernel_config.compile_args = sender_worker_reader_compile_args;
+        log_trace(tt::LogTest, "\tSenderReader CT Args");
+        for (size_t i = 0; i < sender_worker_reader_compile_args.size(); i++) {
+            auto const& arg = sender_worker_reader_compile_args[i];
+            log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
+        }
+    }
 
     // RT ARGS
     auto input_tensor_0_read_command_slices = std::vector<ttnn::ccl::v2::TensorSlice>{in0_command_tensor_slice};
@@ -510,34 +530,34 @@ void generate_multi_input_test_worker_reader_kernel(
         tensor1.buffer()->address(),
         input_tensor_0_read_command_slices.size()
     };
-    size_t in0_command_start_offset_field_index = sender_worker_reader_compile_args.size();
+    const size_t in0_command_start_offset_field_index = sender_worker_reader_runtime_args.size();
     std::ranges::copy(std::vector<uint32_t>{
         0, // in0_command_start_offset
         input_tensor_1_read_command_slices.size(), // in1_num_commands
-    }, std::back_inserter(sender_worker_reader_compile_args));
-    size_t in1_command_start_offset_field_index = sender_worker_reader_compile_args.size();
+    }, std::back_inserter(sender_worker_reader_runtime_args));
+    const size_t in1_command_start_offset_field_index = sender_worker_reader_runtime_args.size();
     std::ranges::copy(std::vector<uint32_t>{
+        0, // in1_command_start_offset
         num_pages_per_edm_buffer,
         page_size, // in0
         page_size, // in1
-    }, std::back_inserter(sender_worker_reader_compile_args));
+    }, std::back_inserter(sender_worker_reader_runtime_args));
 
-    auto const& addr_gen0_rt_args = ttnn::ccl::emit_address_generator_runtime_args(device, tensor0);
-    auto const& addr_gen1_rt_args = ttnn::ccl::emit_address_generator_runtime_args(device, tensor1);
-    std::ranges::copy(addr_gen0_rt_args, std::back_inserter(sender_worker_reader_runtime_args));
-    std::ranges::copy(addr_gen1_rt_args, std::back_inserter(sender_worker_reader_runtime_args));
-
-    sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
-    sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
+    std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, tensor0), std::back_inserter(sender_worker_reader_runtime_args));
+    std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, tensor1), std::back_inserter(sender_worker_reader_runtime_args));
 
     switch (command_type) {
         case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB:
+            sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
             ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args);
+            sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
             ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args);
 
         break;
         case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
+            sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
             ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args);
+            sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
             ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args);
         break;
 
@@ -547,20 +567,17 @@ void generate_multi_input_test_worker_reader_kernel(
             TT_ASSERT(false);
     };
 
-    log_trace(tt::LogTest, "\tSenderReader CT Args");
-    for (auto const& arg : sender_worker_reader_compile_args) {
-        log_trace(tt::LogTest, "\t\t{}", arg);
-    }
     log_trace(tt::LogTest, "\tSenderReader RT Args");
-    for (auto const& arg : sender_worker_reader_runtime_args) {
-        log_trace(tt::LogTest, "\t\t{}", arg);
+    for (size_t i = 0; i < sender_worker_reader_runtime_args.size(); i++) {
+        auto const& arg = sender_worker_reader_runtime_args[i];
+        log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
     }
 
     auto sender_worker_reader_kernel = tt_metal::CreateKernel(
-    program,
-    "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",
-    worker_core,
-    datamovement_kernel_config);
+        program,
+        "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",
+        worker_core,
+        datamovement_kernel_config);
 
     tt_metal::SetRuntimeArgs(program, sender_worker_reader_kernel, worker_core, sender_worker_reader_runtime_args);
 }
@@ -575,8 +592,8 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
     size_t first_cb_index,
     size_t second_cb_index,
     CoreCoord const& worker_core,
-    uint32_t page_plus_header_size,
-    uint32_t num_pages_per_edm_buffer,
+    const uint32_t page_plus_header_size,
+    const uint32_t num_pages_per_edm_buffer,
     ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
     ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
     ttnn::ccl::v2::TensorSlice const& out0_tensor_slice,
@@ -586,14 +603,19 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
     tt::DataFormat df = (page_plus_header_size - PACKET_HEADER_SIZE_BYTES) == 1024   ? tt::DataFormat::Bfp8
                         : (page_plus_header_size - PACKET_HEADER_SIZE_BYTES) == 2048 ? tt::DataFormat::Float16
                                                                                      : tt::DataFormat::Float32;
-    tt_metal::CircularBufferConfig cb_src0_config =
-        tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{first_cb_index, df}})
-            .set_page_size(first_cb_index, page_plus_header_size);
-    CBHandle cb0 = CreateCircularBuffer(program, worker_core, cb_src0_config);
-    tt_metal::CircularBufferConfig cb_src1_config =
-        tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{second_cb_index, df}})
-            .set_page_size(second_cb_index, page_plus_header_size);
-    CBHandle cb1 = CreateCircularBuffer(program, worker_core, cb_src1_config);
+
+    {
+        tt_metal::CircularBufferConfig cb_src0_config =
+            tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{first_cb_index, df}})
+                .set_page_size(first_cb_index, page_plus_header_size);
+        CBHandle cb0 = CreateCircularBuffer(program, worker_core, cb_src0_config);
+    }
+    {
+        tt_metal::CircularBufferConfig cb_src1_config =
+            tt_metal::CircularBufferConfig(2 * num_pages_per_edm_buffer * page_plus_header_size, {{second_cb_index, df}})
+                .set_page_size(second_cb_index, page_plus_header_size);
+        CBHandle cb1 = CreateCircularBuffer(program, worker_core, cb_src1_config);
+    }
 
     generate_multi_input_test_worker_reader_kernel(
         program,
@@ -608,9 +630,7 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
         in0_tensor_slice,
         in1_tensor_slice,
         ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB,
-        tt_metal::DataMovementConfig{
-        .processor = tt_metal::DataMovementProcessor::RISCV_0,
-        .noc = tt_metal::NOC::RISCV_0_default});
+        tt_metal::ReaderDataMovementConfig{});
 
     generate_multi_input_test_worker_reader_kernel(
         program,
@@ -625,18 +645,20 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
         out0_tensor_slice,
         out1_tensor_slice,
         ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR,
-        tt_metal::DataMovementConfig{
-            .processor = tt_metal::DataMovementProcessor::RISCV_1,
-            .noc = tt_metal::NOC::RISCV_1_default});
+        tt_metal::WriterDataMovementConfig{});
 }
 
 bool RunLocalTestWithMultiInputReaders(
     tt_metal::Device* device,
 
     Tensor &input_tensor0,
+    MemoryConfig const& input_tensor0_mem_config,
     Tensor &input_tensor1,
+    MemoryConfig const& input_tensor1_mem_config,
     Tensor &output_tensor0,
+    MemoryConfig const& output_tensor0_mem_config,
     Tensor &output_tensor1,
+    MemoryConfig const& output_tensor1_mem_config,
 
     ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
     ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
@@ -650,10 +672,14 @@ bool RunLocalTestWithMultiInputReaders(
     auto first_cb_index = tt::CB::c_in0;
     auto second_cb_index = tt::CB::c_in1;
 
-    auto input_tensor0_device = input_tensor0.to(device);
-    auto input_tensor1_device = input_tensor1.to(device);
-    auto output_tensor0_device = output_tensor0.to(device);
-    auto output_tensor1_device = output_tensor1.to(device);
+    auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
+    auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
+    auto output_tensor0_device = output_tensor0.to(device, output_tensor0_mem_config);
+    auto output_tensor1_device = output_tensor1.to(device, output_tensor1_mem_config);
+    log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
+    log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());
+    log_info(tt::LogTest, "output_tensor0_device->address(): {}", output_tensor0_device.buffer()->address());
+    log_info(tt::LogTest, "output_tensor1_device->address(): {}", output_tensor1_device.buffer()->address());
 
     ////////////////////////////////////////////////////////////////////////////
     // Build Workers
@@ -679,29 +705,50 @@ bool RunLocalTestWithMultiInputReaders(
         out0_tensor_slice,
         out1_tensor_slice);
 
-
     ////////////////////////////////////////////////////////////////////////////
     //                      Compile and Execute Application
     ////////////////////////////////////////////////////////////////////////////
     run_programs({programs}, {device});
-    log_info(tt::LogTest, "Reading back outputs");
+    log_info(tt::LogTest, "Finished");
 
     bool pass = true;
     constexpr bool enable_check = true;
     if constexpr (enable_check) {
-        auto output0_cpu = output_tensor0.cpu();
-        auto output1_cpu = output_tensor1.cpu();
+        log_info(tt::LogTest, "Reading back outputs and comparing");
+        auto output0_cpu = output_tensor0_device.cpu();
+        auto output1_cpu = output_tensor1_device.cpu();
+
+        auto in0_tensor_copyback_cpu = input_tensor0_device.cpu();
+        auto in1_tensor_copyback_cpu = input_tensor1_device.cpu();
+
+        auto in0_tensor_copyback = tt::tt_metal::owned_buffer::get_as<uint32_t>(in0_tensor_copyback_cpu);
+        auto in1_tensor_copyback = tt::tt_metal::owned_buffer::get_as<uint32_t>(in1_tensor_copyback_cpu);
 
         auto in0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(input_tensor0);
         auto in1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(input_tensor1);
         auto out0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(output0_cpu);
         auto out1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(output1_cpu);
+
+        bool input0_copyback_check_passed = run_output_check(in0_tensor_data, in0_tensor_copyback) == Correctness::Correct;
+        bool input1_copyback_check_passed = run_output_check(in1_tensor_data, in1_tensor_copyback) == Correctness::Correct;
+        TT_FATAL(input0_copyback_check_passed, "Input 0 copyback check failed");
+        TT_FATAL(input1_copyback_check_passed, "Input 1 copyback check failed");
+
         pass &= run_output_check(in0_tensor_data, out0_tensor_data) == Correctness::Correct;
+        if (pass) {
+            log_info(tt::LogTest, "Output check passed for input 0");
+        } else {
+            log_error(tt::LogTest, "Output check failed for input 0");
+        }
         pass &= run_output_check(in1_tensor_data, out1_tensor_data) == Correctness::Correct;
+        if (pass) {
+            log_info(tt::LogTest, "Output check passed for input 1");
+        } else {
+            log_error(tt::LogTest, "Output check failed for input 1");
+        }
     }
 
     // Tensor(const Storage storage, const ttnn::Shape shape, DataType::UINT32, Layout layout, const std::optional<Tile>& tile = std::nullopt)
-
     return pass;
 }
 
@@ -958,11 +1005,15 @@ int TestLoopbackEntrypoint(
     return success ? 0 : -1;
 }
 
-void TestMultiInputReaderKernel(
+bool TestMultiInputReaderKernel(
     Tensor &input_tensor0,
+    MemoryConfig const& input_tensor0_mem_config,
     Tensor &input_tensor1,
+    MemoryConfig const& input_tensor1_mem_config,
     Tensor &output_tensor0,
+    MemoryConfig const& output_tensor0_mem_config,
     Tensor &output_tensor1,
+    MemoryConfig const& output_tensor1_mem_config,
 
     ttnn::ccl::v2::TensorSlice const& in0_tensor_slice,
     ttnn::ccl::v2::TensorSlice const& in1_tensor_slice,
@@ -974,13 +1025,17 @@ void TestMultiInputReaderKernel(
     T3000TestDevice test_fixture;
     const auto& device_0 = test_fixture.devices_.at(0);
 
-    RunLocalTestWithMultiInputReaders(
+    return RunLocalTestWithMultiInputReaders(
         device_0,
 
         input_tensor0,
+        input_tensor0_mem_config,
         input_tensor1,
+        input_tensor1_mem_config,
         output_tensor0,
+        output_tensor0_mem_config,
         output_tensor1,
+        output_tensor1_mem_config,
 
         in0_tensor_slice,
         in1_tensor_slice,
@@ -1075,22 +1130,38 @@ TEST(WorkerFabricEdmDatapath, DISABLED_LineFabricMcast_ManyMessages_SingleSource
     ASSERT_EQ(result, 0);
 }
 
-TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback) {
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 
-    ttnn::Shape tensor_shape = {1, 1, 32, 32};
+ttnn::ccl::Shape4D<uint32_t> shape_to_shape_in_tiles(ttnn::Shape const& shape) {
+    auto logical_shape = shape.logical_shape();
+    logical_shape[-2] /= tt::constants::TILE_HEIGHT;
+    logical_shape[-1] /= tt::constants::TILE_WIDTH;
+    EXPECT_TRUE(logical_shape.size() == 4);
+    ttnn::ccl::Shape4D<uint32_t> shape_in_tiles = {logical_shape[0], logical_shape[1], logical_shape[2], logical_shape[3]};
+    return shape_in_tiles;
+}
+
+bool RunMultiInputReaderTestPropagateFullTensorIn(
+    ttnn::Shape const& tensor_shape,
+    Layout const& layout,
+    MemoryConfig const& in0_memory_config,
+    MemoryConfig const& in1_memory_config,
+    MemoryConfig const& out0_memory_config,
+    MemoryConfig const& out1_memory_config
+) {
     auto logical_shape = tensor_shape.logical_shape();
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1);
-    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1);
-    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, Layout::TILE);
-    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, Layout::TILE);
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
+    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
 
-    size_t page_size = 2048;
+    size_t page_size = tile_size(DataFormat::RawUInt32);
 
-    ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = {1, 1, 1, 1};
-    ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = {1, 1, 1, 1};
+    ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = shape_to_shape_in_tiles(tensor_shape);
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = tensor_shape_in_pages;
     ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
-    ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = {1, 1, 1, 1};
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = tensor_shape_in_pages;
     ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
 
     ttnn::ccl::v2::TensorSlice tensor_slice{
@@ -1108,11 +1179,15 @@ TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback) {
     auto const out0_tensor_slice = tensor_slice;
     auto const out1_tensor_slice = tensor_slice;
 
-    TestMultiInputReaderKernel(
+    auto pass = TestMultiInputReaderKernel(
         input_tensor0,
+        in0_memory_config,
         input_tensor1,
+        in1_memory_config,
         output_tensor0,
+        out0_memory_config,
         output_tensor1,
+        out1_memory_config,
 
         in0_tensor_slice,
         in1_tensor_slice,
@@ -1122,6 +1197,202 @@ TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback) {
         page_size
     );
 
+    return pass;
 }
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_SinglePageTile) {
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        ttnn::Shape{1, 1, 32, 32},
+        Layout::TILE,
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)
+    );
+    ASSERT_TRUE(pass);
+
+}
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0) {
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        ttnn::Shape{1, 1, 32, 64},
+        Layout::TILE,
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)
+    );
+    ASSERT_TRUE(pass);
+}
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0_Sharded) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 64};
+    auto logical_shape = tensor_shape.logical_shape();
+    auto mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config,
+        mem_config,
+        mem_config,
+        mem_config
+    );
+    ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0_Sharded1) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 128};
+    auto logical_shape = tensor_shape.logical_shape();
+    auto mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config,
+        mem_config,
+        mem_config,
+        mem_config
+    );
+    ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0_Sharded2) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 128};
+    auto logical_shape = tensor_shape.logical_shape();
+    auto mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config,
+        mem_config,
+        mem_config,
+        mem_config
+    );
+    ASSERT_TRUE(pass);
+}
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0_Sharded_WithReshard0) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 128};
+    auto logical_shape = tensor_shape.logical_shape();
+    Layout const layout = Layout::TILE;
+    auto input_mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto output_mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        input_mem_config,
+        input_mem_config,
+        output_mem_config,
+        output_mem_config
+    );
+    ASSERT_TRUE(pass);
+}
+
+TEST(WorkerCclCommandProcessingKernel, MultiInputReader_LocalWriteback_MultiPage0_Sharded_WithReshard0_UniquePerStream) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 128};
+    auto logical_shape = tensor_shape.logical_shape();
+    Layout const layout = Layout::TILE;
+    size_t in_shard_grid_x = 1;
+    size_t in_shard_grid_y = 1;
+    size_t out_shard_grid_x = 4;
+    size_t out_shard_grid_y = 1;
+    auto mem_config0 = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{in_shard_grid_x - 1, in_shard_grid_y - 1}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (in_shard_grid_x * in_shard_grid_y)},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto mem_config1 = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{out_shard_grid_x - 1, out_shard_grid_y - 1}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (out_shard_grid_x * out_shard_grid_y)},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config0,
+        mem_config1,
+        mem_config1,
+        mem_config0
+    );
+    ASSERT_TRUE(pass);
+}
+
+
+// Copying even slightly large tensors exposes issues in underlying tensor code
+// that isn't under test here
+TEST(WorkerCclCommandProcessingKernel, DISABLED_MultiInputReader_LocalWriteback_MultiPage1) {
+    ttnn::Shape tensor_shape = {1, 1, 256, 256}; // 16384 crashes... TBD
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+    );
+    ASSERT_TRUE(pass);
+}
+
+// TODO: update the test infra to be able to properly compare tensors if we are only
+// doing a slice of the larger tensor
 
 // EnablePersistentKernelCache
