@@ -44,7 +44,7 @@ def invalidate_vector(test_vector) -> Tuple[bool, Optional[str]]:
     pre_sharded_height = math.prod(input_shape[:-1])
     pre_sharded_width = input_shape[-1]
 
-    if input_layout == ttnn.ROW_MAJOR_LAYOUT and test_vector["input_a_dtype"] == ttnn.bfloat8_b:
+    if input_layout == "ROW_MAJOR_LAYOUT" and test_vector["input_a_dtype"] == ttnn.bfloat8_b:
         return True, "bfloat8_b is only supported on tiled layout"
 
     return False, None
@@ -101,32 +101,3 @@ def run(
     pcc = check_with_pcc(torch_output_tensor, output_tensor, 0.999)
     # print(pcc)
     return [check_with_pcc(torch_output_tensor, output_tensor, 0.999), e2e_perf]
-
-
-# # Run sweeps locally
-# from tests.sweep_framework.framework.permutations import *
-
-# start_time = start_measuring_time()
-# for suite in parameters.keys():
-#     device_id = 0
-#     device = ttnn.open_device(device_id=device_id)
-#     suite_vectors = list(permutations(parameters[suite]))
-#     print(len(suite_vectors))
-#     for vector in suite_vectors:
-#         invalidate_res = invalidate_vector(vector)
-#         if invalidate_res[0]:
-#             print(f"Invalidated: {invalidate_res[1]}")
-#             continue
-#         try:
-#             passed, _ = run(**vector, device=device)
-#             # if passed[0] != True:
-#             #     print(passed)
-#         except Exception as e:
-#             print(e)
-
-#         # break
-
-#     ttnn.close_device(device)
-
-# e2e_perf = stop_measuring_time(start_time)
-# print(f"time {e2e_perf / 1000000000}s")
