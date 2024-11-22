@@ -164,10 +164,22 @@ union cmd_specific_context {
 
 class FabricConnectionManager final {
    public:
-    bool is_connected() const { return has_forward_connection() || has_backward_connection(); }
+    // return if there is/should be a connection - doesn't return whether or not the connection
+    // is actually live
+    bool is_logically_connected() const { return has_forward_connection() || has_backward_connection(); }
+
+    // make the connection live
+    void open() {
+        if (has_forward_connection()) {
+            forward_fabric_sender.open();
+        }
+        if (has_backward_connection()) {
+            backward_fabric_sender.open();
+        }
+    }
     bool has_forward_connection() const { return has_forward_fabric_connection; }
     bool has_backward_connection() const { return has_backward_fabric_connection; }
-    void close_connections() {
+    void close() {
         if (has_forward_connection()) {
             forward_fabric_sender.close();
         }
@@ -321,7 +333,6 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
             cmd_ctx.command_tensor.tensor_slice_shape);
 
         bool last_page_of_worker = false;  // unused - TODO: remove
-
         {
             contig_pages_advanced = std::min<int32_t>(max_pages_readable, contig_pages_);
             contig_pages_advanced = std::min<int32_t>(cmd_ctx.packet_size_in_pages - i, contig_pages_);
@@ -340,7 +351,6 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
             cmd_ctx.command_tensor.tensor_shape,
             contig_pages_advanced
         );
-
     }
 
     noc_async_read_barrier();
@@ -622,7 +632,8 @@ void kernel_main() {
 
     // for testing only - delete later and implement this as a directly passed in command :D
     const uint32_t a_packet_header_addr = get_write_ptr(cb0_id);
-    size_t fabric_teardown_arg_idx = fabric_connection.is_connected() ? get_arg_val<uint32_t>(arg_idx++) : 0;
+    size_t fabric_teardown_arg_idx = fabric_connection.is_logically_connected() ? get_arg_val<uint32_t>(arg_idx++) : 0;
+    DPRINT << "Fabric teardown arg idx: " << (uint32_t)fabric_teardown_arg_idx << "\n";
     //////////////
 
     #ifdef DEBUG_PRINT_ENABLED
@@ -649,6 +660,9 @@ void kernel_main() {
     bool stream0_done = false;
     bool stream1_done = false;
     DPRINT << "Processing commands\n";
+    if (fabric_connection.is_logically_connected()) {
+        fabric_connection.open();
+    }
     while (!stream0_done || !stream1_done) {
         stream0_done = operand_0_cmd_ctx.is_complete();
         stream1_done = operand_1_cmd_ctx.is_complete();
@@ -668,16 +682,19 @@ void kernel_main() {
         }
     }
 
-    if (fabric_connection.is_connected()) {
+    if (fabric_connection.is_logically_connected()) {
         /// if testing
-        auto& fabric_endpoint = fabric_connection.has_forward_connection() ? fabric_connection.get_forward_connection() : fabric_connection.get_backward_connection();
-        terminate_fabric_endpoints_farthest_to_nearest (
-            fabric_endpoint,
-            a_packet_header_addr,
-            fabric_teardown_arg_idx);
+        if (fabric_teardown_arg_idx != 0) {
+            DPRINT << "Tearing down fabric\n";
+            auto& fabric_endpoint = fabric_connection.has_forward_connection() ? fabric_connection.get_forward_connection() : fabric_connection.get_backward_connection();
+            terminate_fabric_endpoints_farthest_to_nearest (
+                fabric_endpoint,
+                a_packet_header_addr,
+                fabric_teardown_arg_idx);
+        }
         //////////////
 
-        fabric_connection.close_connections();
+        fabric_connection.close();
     }
 
     DPRINT << "DONE Processing commands\n";

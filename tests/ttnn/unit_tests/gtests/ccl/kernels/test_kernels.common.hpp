@@ -30,7 +30,7 @@ bool terminate_fabric_endpoints_farthest_to_nearest (
             reinterpret_cast<volatile uint32_t*>(a_packet_header_addr)[sizeof(tt::fabric::PacketHeader) >> 2] = tt::fabric::TerminationSignal::GRACEFULLY_TERMINATE;
             sender.wait_for_empty_write_slot();
             packet_header.to_write()
-                .to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{static_cast<uint8_t>(distance/* - 1*/)})
+                .to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{static_cast<uint8_t>(distance)})
                 .to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
                     termination_addr,
                     sizeof(tt::fabric::PacketHeader) + sizeof(uint32_t),

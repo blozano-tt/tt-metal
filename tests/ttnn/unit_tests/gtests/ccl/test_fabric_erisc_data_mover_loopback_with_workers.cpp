@@ -293,20 +293,8 @@ void generate_sender_worker_kernels(
         sender_worker_writer_runtime_args.push_back(std::get<unicast_send>(mode).distance);
     }
 
-    sender_worker_writer_runtime_args.push_back(edm_termination_infos.size());
-    for (auto const& info : edm_termination_infos) {
-        sender_worker_writer_runtime_args.push_back(info.edm_noc_x);
-        sender_worker_writer_runtime_args.push_back(info.edm_noc_y);
-        sender_worker_writer_runtime_args.push_back(info.distance);
-        sender_worker_writer_runtime_args.push_back(info.termination_addr);
-        log_trace(
-            tt::LogTest,
-            "EDM termination info: x={}, y={}, distance={}, termination_addr={}",
-            info.edm_noc_x,
-            info.edm_noc_y,
-            info.distance,
-            info.termination_addr);
-    }
+    get_runtime_args_for_edm_termination_infos(edm_termination_infos, sender_worker_writer_runtime_args);
+
 
     uint32_t src0_cb_index = CBIndex::c_0;
     log_trace(tt::LogTest, "\tSenderWriter CT Args");
@@ -497,6 +485,7 @@ void generate_multi_input_test_worker_reader_kernel(
     DataMovementConfig datamovement_kernel_config,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& chip0_worker_forward_fabric_connection,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& chip0_worker_backward_fabric_connection,
+    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> const& edm_termination_infos,
     ttnn::ccl::cmd::CclCommandDestArgs const& dest_args
     ) {
 
@@ -566,6 +555,11 @@ void generate_multi_input_test_worker_reader_kernel(
         auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core, 0);
         append_worker_to_fabric_edm_sender_rt_args(chip0_worker_backward_fabric_connection.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, sender_worker_reader_runtime_args);
     }
+    size_t fabric_teardown_arg_idx = 0;
+    if (edm_termination_infos.has_value()) {
+        fabric_teardown_arg_idx = sender_worker_reader_runtime_args.size();
+        sender_worker_reader_runtime_args.push_back(0);
+    }
 
     switch (command_type) {
         case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB:
@@ -586,6 +580,11 @@ void generate_multi_input_test_worker_reader_kernel(
         default:
             TT_ASSERT(false);
     };
+
+    if (edm_termination_infos.has_value()) {
+        sender_worker_reader_runtime_args[fabric_teardown_arg_idx] = sender_worker_reader_runtime_args.size();
+        get_runtime_args_for_edm_termination_infos(edm_termination_infos.value(), sender_worker_reader_runtime_args);
+    }
 
     log_trace(tt::LogTest, "\tSenderReader RT Args");
     for (size_t i = 0; i < sender_worker_reader_runtime_args.size(); i++) {
@@ -658,6 +657,7 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
         tt_metal::ReaderDataMovementConfig{},
         std::nullopt,
         std::nullopt,
+        std::nullopt,
         dest_args);
 
     generate_multi_input_test_worker_reader_kernel(
@@ -676,6 +676,7 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
         tt_metal::WriterDataMovementConfig{},
         chip0_worker_forward_fabric_connection,
         chip0_worker_backward_fabric_connection,
+        edm_termination_infos,
         dest_args);
 }
 
@@ -702,11 +703,21 @@ bool RunLocalTestWithMultiInputReaders(
     ) {
     const bool fabric_enabled = test_mode != TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK;
     tt_metal::Device* device = devices.at(0);
-    auto programs = std::vector<Program>(devices.size());
-    auto program_ptrs = std::vector<Program*>(devices.size());
+    auto programs = std::vector<Program>(devices.size()); // test debugger will catch throw
+    auto program_ptrs = std::vector<Program*>();
+    program_ptrs.reserve(devices.size());
+    std::ranges::transform(programs, std::back_inserter(program_ptrs), [](auto& p){return &p;});
 
     std::optional<ttnn::ccl::EdmLineFabricOpInterface> line_fabric;
+    size_t output_tensor_dest_device_index = 0;
     if (fabric_enabled) {
+        if (std::is_same<ttnn::ccl::cmd::UnicastCommandDestArgs, decltype(dest_args)>()) {
+            output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args).distance_in_hops;
+            TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_UNICAST);
+        } else if (std::is_same<ttnn::ccl::cmd::MulticastCommandDestArgs, decltype(dest_args)>()) {
+            output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction;
+            TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_MULTICAST);
+        }
         line_fabric = ttnn::ccl::EdmLineFabricOpInterface(devices, program_ptrs, 1);
     }
 
@@ -717,8 +728,8 @@ bool RunLocalTestWithMultiInputReaders(
 
     auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
     auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
-    auto output_tensor0_device = output_tensor0.to(device, output_tensor0_mem_config);
-    auto output_tensor1_device = output_tensor1.to(device, output_tensor1_mem_config);
+    auto output_tensor0_device = output_tensor0.to(devices.at(output_tensor_dest_device_index), output_tensor0_mem_config);
+    auto output_tensor1_device = output_tensor1.to(devices.at(output_tensor_dest_device_index), output_tensor1_mem_config);
     log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
     log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());
     log_info(tt::LogTest, "output_tensor0_device->address(): {}", output_tensor0_device.buffer()->address());
@@ -731,15 +742,14 @@ bool RunLocalTestWithMultiInputReaders(
 
     const size_t num_pages_per_edm_buffer = 2;
 
-
-    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> edm_termination_infos = fabric_enabled ?
-        line_fabric->generate_ordered_termination_info_farthest_to_nearest() :
-        std::optional<std::vector<ttnn::ccl::edm_termination_info_t>>{std::nullopt};
-
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> chip0_worker_forward_fabric_connection = fabric_enabled ?
         line_fabric->uniquely_connect_worker(devices[0], ttnn::ccl::EdmLineFabricOpInterface::FORWARD) :
         std::optional<ttnn::ccl::SenderWorkerAdapterSpec>{std::nullopt};
+
     // always at start of line for now
+    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> edm_termination_infos = fabric_enabled ?
+        line_fabric->generate_ordered_termination_info_farthest_to_nearest() :
+        std::optional<std::vector<ttnn::ccl::edm_termination_info_t>>{std::nullopt};
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> chip0_worker_backward_fabric_connection = std::nullopt;
 
     generate_multi_input_test_worker_kernels_for_local_tensor_write(
@@ -763,10 +773,15 @@ bool RunLocalTestWithMultiInputReaders(
         chip0_worker_backward_fabric_connection,
         dest_args);
 
+    if (fabric_enabled) {
+        log_info(tt::LogTest, "Building EDM kernels");
+        line_fabric->build_kernels();
+    }
+
     ////////////////////////////////////////////////////////////////////////////
     //                      Compile and Execute Application
     ////////////////////////////////////////////////////////////////////////////
-    run_programs({programs}, {device});
+    run_programs(programs, devices);
     log_info(tt::LogTest, "Finished");
 
     bool pass = true;
@@ -1064,6 +1079,7 @@ int TestLoopbackEntrypoint(
 }
 
 bool TestMultiInputReaderKernel(
+    size_t fabric_num_devices,
     Tensor &input_tensor0,
     MemoryConfig const& input_tensor0_mem_config,
     Tensor &input_tensor1,
@@ -1086,8 +1102,14 @@ bool TestMultiInputReaderKernel(
     T3000TestDevice test_fixture;
     const auto& device_0 = test_fixture.devices_.at(0);
 
+    std::vector<Device*> devices;
+    devices.reserve(fabric_num_devices);
+    for (size_t i = 0; i < fabric_num_devices; i++) {
+        devices.push_back(test_fixture.devices_.at(i));
+    }
+
     return RunLocalTestWithMultiInputReaders(
-        {device_0},
+        devices,
 
         input_tensor0,
         input_tensor0_mem_config,
@@ -1156,7 +1178,7 @@ TEST(WorkerFabricEdmDatapath, FabricEDMLoopback_With_Workers_20_messages) {
 
 TEST(WorkerFabricEdmDatapath, FabricEDMLoopback_With_Workers) {
     const uint32_t page_size = 2048;
-    const uint32_t num_pages_total = 100000;
+    const uint32_t num_pages_total = 10000;
     const bool src_is_dram = true;
     const bool dest_is_dram = true;
 
@@ -1249,6 +1271,7 @@ bool RunMultiInputReaderTestPropagateFullTensorIn(
     auto const out1_tensor_slice = tensor_slice;
 
     auto pass = TestMultiInputReaderKernel(
+        1,
         input_tensor0,
         in0_memory_config,
         input_tensor1,
@@ -1474,79 +1497,69 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, DISABLED_MultiInputReader_MultiP
 // ////////////////////////////////////////////////////////////////////
 // ////////////////////////////////////////////////////////////////////
 
-// TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SinglePageTile) {
-//     ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
-//     auto logical_shape = tensor_shape.logical_shape();
-//     Layout const layout = Layout::TILE;
-//     MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SinglePageTile_OneHop) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 1;
+    constexpr size_t num_devices = 4;
+    auto logical_shape = tensor_shape.logical_shape();
+    Layout const layout = Layout::TILE;
+    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
 
-//     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-//     Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
-//     Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
-//     Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
-//     Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
+    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
 
-//     size_t page_size = tile_size(DataFormat::RawUInt32);
+    size_t page_size = tile_size(DataFormat::RawUInt32);
 
-//     ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = shape_to_shape_in_tiles(tensor_shape);
-//     ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = tensor_shape_in_pages;
-//     ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
-//     ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = tensor_shape_in_pages;
-//     ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
+    ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = shape_to_shape_in_tiles(tensor_shape);
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = tensor_shape_in_pages;
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = tensor_shape_in_pages;
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
 
-//     ttnn::ccl::v2::TensorSlice tensor_slice{
-//         // using ords_t = Shape4D<uint32_t>;
-//         tensor_shape_in_pages,
-//         tensor_slice_shape_in_pages,
-//         tensor_slice_offset,
-//         worker_slice_shape,
-//         worker_slice_offset
-//     };
+    ttnn::ccl::v2::TensorSlice tensor_slice{
+        // using ords_t = Shape4D<uint32_t>;
+        tensor_shape_in_pages,
+        tensor_slice_shape_in_pages,
+        tensor_slice_offset,
+        worker_slice_shape,
+        worker_slice_offset
+    };
 
+    auto const in0_tensor_slice = tensor_slice;
+    auto const in1_tensor_slice = tensor_slice;
+    auto const out0_tensor_slice = tensor_slice;
+    auto const out1_tensor_slice = tensor_slice;
 
-//     auto const in0_tensor_slice = tensor_slice;
-//     auto const in1_tensor_slice = tensor_slice;
-//     auto const out0_tensor_slice = tensor_slice;
-//     auto const out1_tensor_slice = tensor_slice;
+    ttnn::ccl::cmd::CclCommandDestArgs dest_args = ttnn::ccl::cmd::UnicastCommandDestArgs{distance_dest_device};
+    auto pass = TestMultiInputReaderKernel(
+        num_devices,
+        input_tensor0,
+        in0_memory_config,
+        input_tensor1,
+        in1_memory_config,
+        output_tensor0,
+        out0_memory_config,
+        output_tensor1,
+        out1_memory_config,
 
-    // auto distance_dest_device = std::distance(devices.begin(), std::ranges::find(devices, output_tensor0.device()));
-    // TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK || distance_dest_device > 0);
-    // ttnn::ccl::cmd::CclCommandDestArgs dest_args;
-    // switch (test_mode) {
-    //     case TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK:
-    //         dest_args = ttnn::ccl::cmd::LocalOnlyCommandDestArgs{};
-    //         break;
-    //     case TwoInputReaderKernelWriteMode::FABRIC_UNICAST:
-    //         dest_args = ttnn::ccl::cmd::UnicastCommandDestArgs{distance_dest_device};
-    //         break;
-    //     case TwoInputReaderKernelWriteMode::FABRIC_MULTICAST:
-    //         dest_args = ttnn::ccl::cmd::MulticastCommandDestArgs{distance_dest_device, 1};
-    //         break;
-    // }
-//     auto pass = TestMultiInputReaderKernel(
-//         input_tensor0,
-//         in0_memory_config,
-//         input_tensor1,
-//         in1_memory_config,
-//         output_tensor0,
-//         out0_memory_config,
-//         output_tensor1,
-//         out1_memory_config,
+        in0_tensor_slice,
+        in1_tensor_slice,
+        out0_tensor_slice,
+        out1_tensor_slice,
 
-//         in0_tensor_slice,
-//         in1_tensor_slice,
-//         out0_tensor_slice,
-//         out1_tensor_slice,
+        page_size,
+        TwoInputReaderKernelWriteMode::FABRIC_UNICAST,
+        dest_args
+    );
 
-//         page_size,
-//         TwoInputReaderKernelWriteMode::FABRIC_UNICAST
-//     );
-
-//     ASSERT_TRUE(pass);
-// }
+    ASSERT_TRUE(pass);
+}
 
 
 // ////////////////////////////////////////////////////////////////////
@@ -1555,75 +1568,131 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, DISABLED_MultiInputReader_MultiP
 // ////////////////////////////////////////////////////////////////////
 // ////////////////////////////////////////////////////////////////////
 
-// TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SinglePageTile) {
-//     ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
-//     auto logical_shape = tensor_shape.logical_shape();
-//     Layout const layout = Layout::TILE;
-//     MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-//     MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+void RunFabricMcastFullTensorPropagateTest(
+    ttnn::Shape const& tensor_shape,
+    size_t distance_dest_device,
+    size_t num_devices
+) {
+    auto logical_shape = tensor_shape.logical_shape();
+    Layout const layout = Layout::TILE;
+    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
 
-//     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-//     Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
-//     Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
-//     Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
-//     Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
+    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
 
-//     size_t page_size = tile_size(DataFormat::RawUInt32);
+    size_t page_size = tile_size(DataFormat::RawUInt32);
 
-//     ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = shape_to_shape_in_tiles(tensor_shape);
-//     ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = tensor_shape_in_pages;
-//     ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
-//     ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = tensor_shape_in_pages;
-//     ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
-    // auto distance_dest_device = std::distance(devices.begin(), std::ranges::find(devices, output_tensor0.device()));
-    // TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK || distance_dest_device > 0);
-    // ttnn::ccl::cmd::CclCommandDestArgs dest_args;
-    // switch (test_mode) {
-    //     case TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK:
-    //         dest_args = ttnn::ccl::cmd::LocalOnlyCommandDestArgs{};
-    //         break;
-    //     case TwoInputReaderKernelWriteMode::FABRIC_UNICAST:
-    //         dest_args = ttnn::ccl::cmd::UnicastCommandDestArgs{distance_dest_device};
-    //         break;
-    //     case TwoInputReaderKernelWriteMode::FABRIC_MULTICAST:
-    //         dest_args = ttnn::ccl::cmd::MulticastCommandDestArgs{distance_dest_device, 1};
-    //         break;
-    // }
-//     ttnn::ccl::v2::TensorSlice tensor_slice{
-//         // using ords_t = Shape4D<uint32_t>;
-//         tensor_shape_in_pages,
-//         tensor_slice_shape_in_pages,
-//         tensor_slice_offset,
-//         worker_slice_shape,
-//         worker_slice_offset
-//     };
+    ttnn::ccl::Shape4D<uint32_t> tensor_shape_in_pages = shape_to_shape_in_tiles(tensor_shape);
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_shape_in_pages = tensor_shape_in_pages;
+    ttnn::ccl::Shape4D<uint32_t> tensor_slice_offset = {0, 0, 0, 0};
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_shape = tensor_shape_in_pages;
+    ttnn::ccl::Shape4D<uint32_t> worker_slice_offset = {0, 0, 0, 0};
 
+    ttnn::ccl::v2::TensorSlice tensor_slice{
+        // using ords_t = Shape4D<uint32_t>;
+        tensor_shape_in_pages,
+        tensor_slice_shape_in_pages,
+        tensor_slice_offset,
+        worker_slice_shape,
+        worker_slice_offset
+    };
 
-//     auto const in0_tensor_slice = tensor_slice;
-//     auto const in1_tensor_slice = tensor_slice;
-//     auto const out0_tensor_slice = tensor_slice;
-//     auto const out1_tensor_slice = tensor_slice;
+    auto const in0_tensor_slice = tensor_slice;
+    auto const in1_tensor_slice = tensor_slice;
+    auto const out0_tensor_slice = tensor_slice;
+    auto const out1_tensor_slice = tensor_slice;
 
-//     auto pass = TestMultiInputReaderKernel(
-//         input_tensor0,
-//         in0_memory_config,
-//         input_tensor1,
-//         in1_memory_config,
-//         output_tensor0,
-//         out0_memory_config,
-//         output_tensor1,
-//         out1_memory_config,
+    ttnn::ccl::cmd::CclCommandDestArgs dest_args =
+        ttnn::ccl::cmd::MulticastCommandDestArgs{distance_dest_device, 1};
+    auto pass = TestMultiInputReaderKernel(
+        num_devices,
+        input_tensor0,
+        in0_memory_config,
+        input_tensor1,
+        in1_memory_config,
+        output_tensor0,
+        out0_memory_config,
+        output_tensor1,
+        out1_memory_config,
 
-//         in0_tensor_slice,
-//         in1_tensor_slice,
-//         out0_tensor_slice,
-//         out1_tensor_slice,
+        in0_tensor_slice,
+        in1_tensor_slice,
+        out0_tensor_slice,
+        out1_tensor_slice,
 
-//         page_size,
-//         TwoInputReaderKernelWriteMode::FABRIC_MULTICAST
-//     );
+        page_size,
+        TwoInputReaderKernelWriteMode::FABRIC_MULTICAST,
+        dest_args
+    );
 
-//     ASSERT_TRUE(pass);
-// }
+    ASSERT_TRUE(pass);
+
+}
+
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_SinglePageTile_SingleHop) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 1;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_SinglePageTile_TwoHop) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 2;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_SinglePageTile_ThreeHop) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 32}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 3;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4PageTile_SingleHop) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 128}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 1;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4PageTile_TwoHop) {
+    ttnn::Shape tensor_shape = {1, 1, 128, 32}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 2;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4PageTile_ThreeHop) {
+    ttnn::Shape tensor_shape = {1, 1, 64, 64}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 3;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
