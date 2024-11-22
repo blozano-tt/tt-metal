@@ -26,6 +26,8 @@
 #include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_command.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -471,13 +473,11 @@ bool RunLoopbackTest(
 
 void generate_multi_input_test_worker_reader_kernel(
     Program& program,
-    size_t first_cb_index,
-    size_t second_cb_index,
-    Tensor const& tensor0,
-    Tensor const& tensor1,
+    std::vector<size_t> const& cb_indices,
+    std::vector<Tensor*> const& tensors,
     Device* device,
     uint32_t page_size,
-    CoreCoord const& worker_core,
+    CoreRangeSet const& worker_core_range,
     uint32_t num_pages_per_edm_buffer,
     ttnn::ccl::v2::TensorSlice const& in0_command_tensor_slice,
     ttnn::ccl::v2::TensorSlice const& in1_command_tensor_slice,
@@ -489,125 +489,44 @@ void generate_multi_input_test_worker_reader_kernel(
     ttnn::ccl::cmd::CclCommandDestArgs const& dest_args
     ) {
 
-    if (tensor0.is_sharded()) {
-        datamovement_kernel_config.defines["IN0_SHARDED_MEM_LAYOUT"] = "1";
-    }
-    if (tensor1.is_sharded()) {
-        datamovement_kernel_config.defines["IN1_SHARDED_MEM_LAYOUT"] = "1";
-    }
+    TT_ASSERT(tensors.size() > 0 && tensors.size() <= 2);
+    TT_ASSERT(cb_indices.size() == tensors.size());
 
-    { // CT ARGS
-        std::vector<uint32_t> sender_worker_reader_compile_args = {
-            static_cast<uint32_t>(tensor0.buffer()->buffer_layout()), // TODO: refactor out to generate_tensor_ct_args
-            static_cast<uint32_t>(tensor0.buffer()->buffer_type()),
-            static_cast<uint32_t>(tensor0.layout()),
-            first_cb_index,
-            static_cast<uint32_t>(tensor1.buffer()->buffer_layout()),
-            static_cast<uint32_t>(tensor1.buffer()->buffer_type()),
-            static_cast<uint32_t>(tensor1.layout()),
-            second_cb_index
-        };
-        std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor0), std::back_inserter(sender_worker_reader_compile_args));
-        std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(tensor1), std::back_inserter(sender_worker_reader_compile_args));
-
-        datamovement_kernel_config.compile_args = sender_worker_reader_compile_args;
-        log_trace(tt::LogTest, "\tSenderReader CT Args");
-        for (size_t i = 0; i < sender_worker_reader_compile_args.size(); i++) {
-            auto const& arg = sender_worker_reader_compile_args[i];
-            log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
-        }
-    }
-
-    // RT ARGS
-    auto input_tensor_0_read_command_slices = std::vector<ttnn::ccl::v2::TensorSlice>{in0_command_tensor_slice};
-    auto input_tensor_1_read_command_slices = std::vector<ttnn::ccl::v2::TensorSlice>{in1_command_tensor_slice};
-    std::vector<uint32_t> sender_worker_reader_runtime_args{
-        tensor0.buffer()->address(),
-        tensor1.buffer()->address(),
-        input_tensor_0_read_command_slices.size()
-    };
-    const size_t in0_command_start_offset_field_index = sender_worker_reader_runtime_args.size();
-    std::ranges::copy(std::vector<uint32_t>{
-        0, // in0_command_start_offset
-        input_tensor_1_read_command_slices.size(), // in1_num_commands
-    }, std::back_inserter(sender_worker_reader_runtime_args));
-    const size_t in1_command_start_offset_field_index = sender_worker_reader_runtime_args.size();
-    std::ranges::copy(std::vector<uint32_t>{
-        0, // in1_command_start_offset
-        num_pages_per_edm_buffer,
-        page_size, // in0
-        page_size, // in1
-    }, std::back_inserter(sender_worker_reader_runtime_args));
-
-    std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, tensor0), std::back_inserter(sender_worker_reader_runtime_args));
-    std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, tensor1), std::back_inserter(sender_worker_reader_runtime_args));
-
-    // TODO: Handle teardown signalling
-    sender_worker_reader_runtime_args.push_back(chip0_worker_forward_fabric_connection.has_value());
-    if (chip0_worker_forward_fabric_connection.has_value()) {
-        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core, 0);
-        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core, 0);
-        append_worker_to_fabric_edm_sender_rt_args(chip0_worker_forward_fabric_connection.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, sender_worker_reader_runtime_args);
-    }
-    sender_worker_reader_runtime_args.push_back(chip0_worker_backward_fabric_connection.has_value());
-    if (chip0_worker_backward_fabric_connection.has_value()) {
-        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core, 0);
-        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core, 0);
-        append_worker_to_fabric_edm_sender_rt_args(chip0_worker_backward_fabric_connection.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, sender_worker_reader_runtime_args);
-    }
-    size_t fabric_teardown_arg_idx = 0;
-    if (edm_termination_infos.has_value()) {
-        fabric_teardown_arg_idx = sender_worker_reader_runtime_args.size();
-        sender_worker_reader_runtime_args.push_back(0);
-    }
-
-    switch (command_type) {
-        case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB:
-            sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
-            ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args, dest_args);
-            sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
-            ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args, dest_args);
-        break;
-        case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
-            sender_worker_reader_runtime_args[in0_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
-            ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_0_read_command_slices, sender_worker_reader_runtime_args, dest_args);
-            sender_worker_reader_runtime_args[in1_command_start_offset_field_index] = sender_worker_reader_runtime_args.size();
-            ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(input_tensor_1_read_command_slices, sender_worker_reader_runtime_args, dest_args);
-        break;
-
-        case ttnn::ccl::cmd::CclCommandCode::STREAM_EDM_TO_TENSOR:
-        case ttnn::ccl::cmd::CclCommandCode::INVALID:
-        default:
-            TT_ASSERT(false);
-    };
-
-    if (edm_termination_infos.has_value()) {
-        sender_worker_reader_runtime_args[fabric_teardown_arg_idx] = sender_worker_reader_runtime_args.size();
-        get_runtime_args_for_edm_termination_infos(edm_termination_infos.value(), sender_worker_reader_runtime_args);
-    }
-
-    log_trace(tt::LogTest, "\tSenderReader RT Args");
-    for (size_t i = 0; i < sender_worker_reader_runtime_args.size(); i++) {
-        auto const& arg = sender_worker_reader_runtime_args[i];
-        log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
-    }
-
-    auto sender_worker_reader_kernel = tt_metal::CreateKernel(
+    auto sender_worker_reader_kernel = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
         program,
-        "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",
-        worker_core,
-        datamovement_kernel_config);
+        cb_indices,
+        tensors,
+        worker_core_range,
+        datamovement_kernel_config
+    );
 
-    tt_metal::SetRuntimeArgs(program, sender_worker_reader_kernel, worker_core, sender_worker_reader_runtime_args);
+
+    ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_rt_args(
+        program,
+        sender_worker_reader_kernel,
+        cb_indices,
+        tensors,
+        device,
+        page_size,
+        worker_core_range,
+        num_pages_per_edm_buffer,
+        {{in0_command_tensor_slice}, {in1_command_tensor_slice}},
+        command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
+        chip0_worker_forward_fabric_connection,
+        chip0_worker_backward_fabric_connection,
+        edm_termination_infos,
+        {dest_args, dest_args}
+    );
+
 }
 
 void generate_multi_input_test_worker_kernels_for_local_tensor_write(
     Program& program,
     Device* device,
-    Tensor const& input_tensor0,
-    Tensor const& input_tensor1,
-    Tensor const& output_tensor0,
-    Tensor const& output_tensor1,
+    Tensor &input_tensor0,
+    Tensor &input_tensor1,
+    Tensor &output_tensor0,
+    Tensor &output_tensor1,
     size_t first_cb_index,
     size_t second_cb_index,
     CoreCoord const& worker_core,
@@ -643,13 +562,11 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
 
     generate_multi_input_test_worker_reader_kernel(
         program,
-        first_cb_index,
-        second_cb_index,
-        input_tensor0,
-        input_tensor1,
+        {first_cb_index, second_cb_index},
+        {&input_tensor0, &input_tensor1},
         device,
         page_plus_header_size - PACKET_HEADER_SIZE_BYTES,
-        worker_core,
+        CoreRangeSet({CoreRange(worker_core)}),
         num_pages_per_edm_buffer,
         in0_tensor_slice,
         in1_tensor_slice,
@@ -662,13 +579,11 @@ void generate_multi_input_test_worker_kernels_for_local_tensor_write(
 
     generate_multi_input_test_worker_reader_kernel(
         program,
-        first_cb_index,
-        second_cb_index,
-        output_tensor0,
-        output_tensor1,
+        {first_cb_index, second_cb_index},
+        {&output_tensor0, &output_tensor1},
         device,
         page_plus_header_size - PACKET_HEADER_SIZE_BYTES,
-        worker_core,
+        CoreRangeSet({CoreRange(worker_core)}),
         num_pages_per_edm_buffer,
         out0_tensor_slice,
         out1_tensor_slice,

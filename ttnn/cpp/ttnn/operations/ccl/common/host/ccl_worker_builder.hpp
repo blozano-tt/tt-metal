@@ -43,6 +43,33 @@ void emit_ccl_send_slice_sequence_commands(std::vector<v1::TensorSlice> const& s
 void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 
+
+// TODO: Bundle into command bundle per command stream to cut down
+//       on args and improve usability
+void generate_multi_command_stream_kernel_rt_args(
+    Program& program,
+    KernelHandle kernel_id,
+    std::vector<size_t> const& cb_ids,
+    std::vector<Tensor*> const& tensors,
+    Device* device,
+    uint32_t page_size,                // TODO: get from tensors
+    CoreRangeSet const& worker_core_range,
+    uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& command_tensor_slices,
+    ttnn::ccl::cmd::CclCommandCode command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections,
+    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> const& edm_termination_infos,
+    std::vector<ttnn::ccl::cmd::CclCommandDestArgs> const& dest_args
+);
+KernelHandle generate_multi_command_stream_kernel_ct_args(
+    Program& program,
+    std::vector<size_t> const& cb_indices,
+    std::vector<Tensor*> const& tensors,
+    CoreRangeSet const& worker_core_range,
+    DataMovementConfig datamovement_kernel_config
+);
+
 struct CCLWorkerArgBuilder {
     CCLWorkerArgBuilder (
         tt::tt_metal::Device const* device,

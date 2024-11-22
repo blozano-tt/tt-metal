@@ -13,6 +13,7 @@
 
 #include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp"
+#include "tt_metal/host_api.hpp"
 
 namespace ttnn {
 namespace ccl {
@@ -216,6 +217,158 @@ void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice
 }
 void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
     generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR, args_out, dest_args);
+}
+
+
+
+
+KernelHandle generate_multi_command_stream_kernel_ct_args(
+    Program& program,
+    std::vector<size_t> const& cb_indices,
+    std::vector<Tensor*> const& tensors,
+    CoreRangeSet const& worker_core_range,
+    DataMovementConfig datamovement_kernel_config
+) {
+    if (tensors[0]->is_sharded()) {
+        datamovement_kernel_config.defines["IN0_SHARDED_MEM_LAYOUT"] = "1";
+    }
+    if (tensors.size() > 1 && tensors[1]->is_sharded()) {
+        datamovement_kernel_config.defines["IN1_SHARDED_MEM_LAYOUT"] = "1";
+    }
+    if (tensors.size() == 1) {
+        // single input so we need to disable the second one
+        datamovement_kernel_config.defines["SINGLE_INPUT_MODE"] = "1";
+    }
+
+    { // CT ARGS
+        std::vector<uint32_t> ct_args;
+        for (size_t i = 0; i < tensors.size(); i++) {
+            std::ranges::copy(
+                std::array<uint32_t, 4>{static_cast<uint32_t>(
+                     tensors[i]->buffer()->buffer_layout()),  // TODO: refactor out to generate_tensor_ct_args
+                 static_cast<uint32_t>(tensors[i]->buffer()->buffer_type()),
+                 static_cast<uint32_t>(tensors[i]->layout()),
+                 static_cast<uint32_t>(cb_indices[i])},
+                std::back_inserter(ct_args));
+        }
+        for (size_t i = 0; i < tensors.size(); i++) {
+            std::ranges::copy(ttnn::ccl::emit_address_generator_compile_time_args(*tensors[i]), std::back_inserter(ct_args));
+        }
+
+        datamovement_kernel_config.compile_args = ct_args;
+        log_trace(tt::LogTest, "\tSenderReader CT Args");
+        for (size_t i = 0; i < ct_args.size(); i++) {
+            auto const& arg = ct_args[i];
+            log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
+        }
+    }
+    auto sender_worker_reader_kernel = tt::tt_metal::CreateKernel(
+        program,
+        "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",
+        worker_core_range,
+        datamovement_kernel_config);
+
+    return sender_worker_reader_kernel;
+}
+
+
+void generate_multi_command_stream_kernel_rt_args(
+    Program& program,
+    KernelHandle kernel_id,
+    std::vector<size_t> const& cb_ids,
+    std::vector<Tensor*> const& tensors,
+    Device* device,
+    uint32_t page_size,                // TODO: get from tensors
+    CoreRangeSet const& worker_core_range,
+    uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& command_tensor_slices,
+    ttnn::ccl::cmd::CclCommandCode command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections,
+    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> const& edm_termination_infos,
+    std::vector<ttnn::ccl::cmd::CclCommandDestArgs> const& dest_args
+) {
+    for (size_t i = 0; i < tensors.size(); i++) {
+        TT_FATAL(tensors[i] != nullptr, "Tensor at index {} is nullptr", i);
+    }
+
+    TT_FATAL(tensors.size() > 0 && tensors.size() <= 2, "Size mismatch between tensors and cb_ids");
+    TT_FATAL(cb_ids.size() == tensors.size(), "Size mismatch between cb_ids and tensors");
+    TT_FATAL(command_tensor_slices.size() == tensors.size(), "Size mismatch between command_tensor_slices and tensors");
+    TT_FATAL(dest_args.size() == tensors.size(), "Size mismatch between dest_args and tensors");
+    // RT ARGS
+    const size_t num_command_streams = tensors.size();
+    auto command_stream_start_arg_indices = std::vector<size_t>(num_command_streams, 0);
+    std::vector<uint32_t> rt_args;
+    rt_args.reserve(100);
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(tensors[i]->buffer()->address());
+    }
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(command_tensor_slices[i].size()); // input_tensor_0_read_command_slices
+        command_stream_start_arg_indices[i] = rt_args.size();
+        rt_args.push_back(0); // in0_command_start_offset
+    }
+    rt_args.push_back(num_pages_per_edm_buffer);
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(page_size); // in0
+    }
+
+    for (size_t i = 0; i < num_command_streams; i++) {
+        std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, *tensors[i]), std::back_inserter(rt_args));
+    }
+
+    // TODO: Handle teardown signalling
+    rt_args.push_back(forward_fabric_connections.has_value());
+    if (forward_fabric_connections.has_value()) {
+        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        append_worker_to_fabric_edm_sender_rt_args(forward_fabric_connections.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, rt_args);
+    }
+    rt_args.push_back(backward_fabric_connections.has_value());
+    if (backward_fabric_connections.has_value()) {
+        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        append_worker_to_fabric_edm_sender_rt_args(backward_fabric_connections.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, rt_args);
+    }
+    size_t fabric_teardown_arg_idx = 0;
+    if (edm_termination_infos.has_value()) {
+        fabric_teardown_arg_idx = rt_args.size();
+        rt_args.push_back(0);
+    }
+
+    switch (command_type) {
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB:
+            for (size_t i = 0; i < num_command_streams; i++) {
+                rt_args[command_stream_start_arg_indices[i]] = rt_args.size();
+                ttnn::ccl::worker_detail::generate_ccl_read_to_cb_slice_sequence_commands(command_tensor_slices[i], rt_args, dest_args[i]);
+            }
+        break;
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
+            for (size_t i = 0; i < num_command_streams; i++) {
+                rt_args[command_stream_start_arg_indices[i]] = rt_args.size();
+                ttnn::ccl::worker_detail::generate_ccl_cb_to_tensor_slice_sequence_commands(command_tensor_slices[i], rt_args, dest_args[i]);
+            }
+        break;
+
+        case ttnn::ccl::cmd::CclCommandCode::STREAM_EDM_TO_TENSOR:
+        case ttnn::ccl::cmd::CclCommandCode::INVALID:
+        default:
+            TT_ASSERT(false);
+    };
+
+    if (edm_termination_infos.has_value()) {
+        rt_args[fabric_teardown_arg_idx] = rt_args.size();
+        get_runtime_args_for_edm_termination_infos(edm_termination_infos.value(), rt_args);
+    }
+
+    log_trace(tt::LogTest, "\tMulti-input command processor RT Args");
+    for (size_t i = 0; i < rt_args.size(); i++) {
+        auto const& arg = rt_args[i];
+        log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
+    }
+    tt::tt_metal::SetRuntimeArgs(program, kernel_id, worker_core_range, rt_args);
+
 }
 
 std::vector<uint32_t> CCLWorkerArgBuilder::generate_sender_reader_kernel_rt_args(

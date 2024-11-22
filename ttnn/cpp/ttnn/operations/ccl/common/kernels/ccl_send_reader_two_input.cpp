@@ -36,10 +36,12 @@ constexpr TensorMemoryLayout tensor0_layout = static_cast<TensorMemoryLayout>(ge
 constexpr BufferType buffer0_type = static_cast<BufferType>(get_compile_time_arg_val(1));
 constexpr Layout tensor0_page_layout = static_cast<Layout>(get_compile_time_arg_val(2));
 constexpr uint32_t cb0_id = get_compile_time_arg_val(3);
+#ifndef SINGLE_INPUT_MODE
 constexpr TensorMemoryLayout tensor1_layout = static_cast<TensorMemoryLayout>(get_compile_time_arg_val(4));
 constexpr BufferType buffer1_type = static_cast<BufferType>(get_compile_time_arg_val(5));
 constexpr Layout tensor1_page_layout = static_cast<Layout>(get_compile_time_arg_val(6));
 constexpr uint32_t cb1_id = get_compile_time_arg_val(7);
+#endif
 
 struct sharded_addrgen_fields {
     bool is_sharded = false;
@@ -52,8 +54,9 @@ struct sharded_addrgen_fields {
     bool tensor_shard_grid_transposed = 0;
 };
 
-
 #ifdef IN0_SHARDED_MEM_LAYOUT
+  #ifndef SINGLE_INPUT_MODE
+// TWO INPUT MODE
 constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {
     true,
     get_compile_time_arg_val(8),
@@ -64,10 +67,26 @@ constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {
     get_compile_time_arg_val(13),
     get_compile_time_arg_val(14) != 0
 };
+  #else
+// SINGLE INPUT MODE - SHARDED
+constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {
+    true,
+    get_compile_time_arg_val(4),
+    get_compile_time_arg_val(5),
+    get_compile_time_arg_val(6),
+    get_compile_time_arg_val(7),
+    get_compile_time_arg_val(8),
+    get_compile_time_arg_val(9),
+    get_compile_time_arg_val(10) != 0
+};
+
+  #endif
 #else
-constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {0, 0, 0, 0, 0, 0, 0, 0};
+  constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {0, 0, 0, 0, 0, 0, 0, 0};
 #endif
 
+
+#ifndef SINGLE_INPUT_MODE
 #if defined(IN1_SHARDED_MEM_LAYOUT)
 #if defined(IN0_SHARDED_MEM_LAYOUT)
 constexpr sharded_addrgen_fields in1_sharded_addrgen_fields = {
@@ -93,6 +112,7 @@ constexpr sharded_addrgen_fields in1_sharded_addrgen_fields = {
 #endif
 #else
 constexpr sharded_addrgen_fields in1_sharded_addrgen_fields = {0, 0, 0, 0, 0, 0, 0, 0};
+#endif
 #endif
 
 
@@ -529,13 +549,6 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             contig_pages_advanced
         );
 
-        // // Dispatch to the writer
-        // {
-        //     DPRINT << "\tnoc_async_read( " << (uint64_t)noc_addr << ", " << (uint32_t)l1_read_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
-
-        //     noc_async_write(noc_addr, l1_read_addr, cmd_ctx.page_size * contig_pages_advanced);
-        // }
-
         auto done_worker_slice = ttnn::ccl::v2::advance_worker_global_page(
             cmd_specific_ctx.curr_tile_id, // Updated internally
             cmd_specific_ctx.offset_into_worker_slice,
@@ -546,24 +559,6 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             contig_pages_advanced
         );
 
-    // uint32_t n_pages = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
-
-
-    // bool last_page_of_worker = false;  // unused - TODO: remove
-    // v2::write_wrapped_chunk<TENSOR_LAYOUT, MEM_LAYOUT>(
-    //     cmd_specific_ctx.curr_tile_id,
-    //     cmd_specific_ctx.offset_into_worker_slice,
-    //     cmd_ctx.command_tensor.worker_start_offset_in_slice,
-    //     cmd_specific_ctx.valid_worker_slice_shape,
-    //     // In tiles for tile layout
-    //     cmd_ctx.command_tensor.tensor_shape,
-    //     cmd_ctx.command_tensor.tensor_slice_shape,
-    //     cmd_ctx.cb_id,
-    //     cmd_ctx.tensor_addrgen,
-    //     n_pages,
-    //     cmd_ctx.page_size,
-    //     last_page_of_worker
-    // );
     }
     noc_async_writes_flushed();
 
@@ -615,17 +610,24 @@ void kernel_main() {
     address_t tensor_address1 = get_arg_val<address_t>(arg_idx++);
     size_t num_commands0 = get_arg_val<address_t>(arg_idx++);
     size_t command0_start_offset = get_arg_val<address_t>(arg_idx++);
+
+    #ifndef SINGLE_INPUT_MODE
     size_t num_commands1 = get_arg_val<address_t>(arg_idx++);
     size_t command1_start_offset = get_arg_val<address_t>(arg_idx++);
+    #endif
 
     // Assuming whole page transmissions (which is the only mode we support at the moment)
     // -> however, wanted to call it out here to make it clear that we need to pull this
     //    out when we start enabling other modes
     const uint32_t packet_size_in_pages = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t tensor0_page_size = get_arg_val<uint32_t>(arg_idx++);
+    #ifndef SINGLE_INPUT_MODE
     const uint32_t tensor1_page_size = get_arg_val<uint32_t>(arg_idx++);
+    #endif
     auto tensor0_addrgen = build_source_address_generator<tensor0_layout, buffer0_type, tensor0_page_layout>(arg_idx, tensor_address0, tensor0_page_size, in0_sharded_addrgen_fields, cb0_id);
+    #ifndef SINGLE_INPUT_MODE
     auto tensor1_addrgen = build_source_address_generator<tensor1_layout, buffer1_type, tensor1_page_layout>(arg_idx, tensor_address1, tensor1_page_size, in1_sharded_addrgen_fields, cb1_id);
+    #endif
 
     // TODO: move to common
     auto fabric_connection = FabricConnectionManager::build_from_args(arg_idx);
@@ -649,6 +651,8 @@ void kernel_main() {
         cb0_id,
         tensor0_page_size,
         packet_size_in_pages);
+    bool stream0_done = false;
+    #ifndef SINGLE_INPUT_MODE
     auto operand_1_cmd_ctx = command_context_t(
         fabric_connection,
         tensor1_addrgen,
@@ -657,15 +661,17 @@ void kernel_main() {
         cb1_id,
         tensor1_page_size,
         packet_size_in_pages);
-    bool stream0_done = false;
     bool stream1_done = false;
+    #endif
     DPRINT << "Processing commands\n";
     if (fabric_connection.is_logically_connected()) {
         fabric_connection.open();
     }
     while (!stream0_done || !stream1_done) {
         stream0_done = operand_0_cmd_ctx.is_complete();
+        #ifndef SINGLE_INPUT_MODE
         stream1_done = operand_1_cmd_ctx.is_complete();
+        #endif
         if (!stream0_done) {
             if (!operand_0_cmd_ctx.current_command_active()) {
                 DPRINT << "fetch_next_command0\n";
@@ -673,6 +679,7 @@ void kernel_main() {
             };
             try_advance<tensor0_layout, tensor0_page_layout>(operand_0_cmd_ctx);
         }
+        #ifndef SINGLE_INPUT_MODE
         if (!stream1_done) {
             if (!operand_1_cmd_ctx.current_command_active()) {
                 DPRINT << "fetch_next_command1\n";
@@ -680,6 +687,7 @@ void kernel_main() {
             }
             try_advance<tensor1_layout, tensor1_page_layout>(operand_1_cmd_ctx);
         }
+        #endif
     }
 
     if (fabric_connection.is_logically_connected()) {
