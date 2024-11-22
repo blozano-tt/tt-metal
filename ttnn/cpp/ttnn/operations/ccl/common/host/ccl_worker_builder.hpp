@@ -38,10 +38,10 @@ Shape4D<uint32_t> to_4d_offset(tt_xy_pair const& offset);
 size_t get_volume(tt_xy_pair const& shape);
 
 void generate_ccl_slice_sequence_commands(std::vector<TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out);
-void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out);
+void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 void emit_ccl_send_slice_sequence_commands(std::vector<v1::TensorSlice> const& slices, std::vector<uint32_t>& args_out);
-void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out);
-void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out);
+void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
+void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 
 struct CCLWorkerArgBuilder {
     CCLWorkerArgBuilder (

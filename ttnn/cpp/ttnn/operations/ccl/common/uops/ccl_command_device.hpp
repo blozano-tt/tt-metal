@@ -47,10 +47,10 @@ namespace cmd {
 CclCommandHeader update_command_tensor(std::size_t &arg_idx, CclCommandTensor &cmd_tensor) {
     auto cmd = CclCommandHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
     #ifdef DEBUG_PRINT_ENABLED
-    DPRINT << "CMD (code=" << (uint32_t)cmd.code << ", arg_count=" << (uint32_t)cmd.arg_count << ")\n";
+    DPRINT << "CMD (code=" << (uint32_t)cmd.code << ", dst_t=" << (uint32_t)cmd.dest_type << ", arg_count=" << (uint32_t)cmd.arg_count << ")\n";
     #endif
 
-    for (std::size_t i = 0; i < cmd.arg_count; i++) {
+    for (size_t i = 0; i < cmd.arg_count; i++) {
 
         // Note that we choose to reinterpret our pointers as volatile so that in the future we can add streaming
         // of additional commands from some backing memory (e.g. dram or L1), potentially by another core, without

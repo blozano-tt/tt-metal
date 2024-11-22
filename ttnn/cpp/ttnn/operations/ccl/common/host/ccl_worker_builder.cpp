@@ -51,8 +51,14 @@ size_t get_volume(tt_xy_pair const& shape) {
     return shape.x * shape.y;
 }
 
+
+
 template <typename TensorSliceType>
-void generate_ccl_slice_sequence_commands_impl(std::vector<TensorSliceType> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out) {
+void generate_ccl_slice_sequence_commands_impl(
+    std::vector<TensorSliceType> const& slices,
+    ttnn::ccl::cmd::CclCommandCode command_type,
+    std::vector<uint32_t>& args_out,
+    ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
     for (std::size_t i = 0; i < slices.size(); i++) {
         auto const& slice = slices[i];
         // Copy the header
@@ -60,7 +66,7 @@ void generate_ccl_slice_sequence_commands_impl(std::vector<TensorSliceType> cons
             const std::size_t args_index_old = args_out.size();
             // push back Command Header
             args_out.push_back(static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandHeader::to_uint32(
-                ttnn::ccl::cmd::CclCommandHeader{command_type, 1})));
+                ttnn::ccl::cmd::CclCommandHeader{command_type, dest_args, 1})));
 
             // push back arg 0 header
             args_out.push_back(static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES));
@@ -93,7 +99,7 @@ void generate_ccl_slice_sequence_commands_impl(std::vector<TensorSliceType> cons
             const std::size_t args_index_old = args_out.size();
             auto header_index = args_out.size();
             args_out.push_back(static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandHeader::to_uint32(
-                ttnn::ccl::cmd::CclCommandHeader{command_type, 1})));
+                ttnn::ccl::cmd::CclCommandHeader{command_type, dest_args, 1})));
             std::size_t num_args = 0;
 
             // tensor shape
@@ -182,7 +188,7 @@ void generate_ccl_slice_sequence_commands_impl(std::vector<TensorSliceType> cons
             }
 
             args_out[header_index] = static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandHeader::to_uint32(
-                ttnn::ccl::cmd::CclCommandHeader{command_type, 1}));
+                ttnn::ccl::cmd::CclCommandHeader{command_type, dest_args, 1}));
 
             std::size_t args_index_new = args_out.size();
             std::stringstream ss; ss << "ccl_send command " << i << " has " << args_index_new - args_index_old << " args:\n";
@@ -196,20 +202,20 @@ void generate_ccl_slice_sequence_commands_impl(std::vector<TensorSliceType> cons
 
 
 void generate_ccl_slice_sequence_commands(std::vector<TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out) {
-    generate_ccl_slice_sequence_commands_impl(slices, command_type, args_out);
+    generate_ccl_slice_sequence_commands_impl(slices, command_type, args_out, ttnn::ccl::cmd::LocalOnlyCommandDestArgs{});
 }
-void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out) {
-    generate_ccl_slice_sequence_commands_impl(slices, command_type, args_out);
+void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
+    generate_ccl_slice_sequence_commands_impl(slices, command_type, args_out, dest_args);
 }
 
 void emit_ccl_send_slice_sequence_commands(std::vector<TensorSlice> const& slices, std::vector<uint32_t>& args_out) {
     generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM, args_out);
 }
-void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out) {
-    generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB, args_out);
+void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
+    generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB, args_out, dest_args);
 }
-void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out) {
-    generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR, args_out);
+void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
+    generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR, args_out, dest_args);
 }
 
 std::vector<uint32_t> CCLWorkerArgBuilder::generate_sender_reader_kernel_rt_args(

@@ -6,8 +6,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <variant>
 
 #include "ttnn/cpp/ttnn/operations/ccl/common/types/ccl_types.hpp"
+
+// For command dest type
+#include "ttnn/cpp/ttnn/operations/ccl/kernels/edm_fabric/fabric_edm_packet_header.hpp"
 
 namespace ttnn {
 namespace ccl {
@@ -236,15 +240,65 @@ enum class CclCommandCode : uint8_t {
     INVALID
 };
 
+
+struct DestTypeArgsNull {
+    uint8_t reserved1;
+    uint8_t reserved2;
+};
+static_assert(sizeof(DestTypeArgsNull) == 2);
+struct UnicastCommandDestArgs {
+    uint8_t distance_in_hops;
+    bool is_forward_direction;
+};
+struct MulticastCommandDestArgs {
+    uint8_t num_targets_forward_direction;
+    uint8_t num_targets_backward_direction;
+};
+using LocalOnlyCommandDestArgs = DestTypeArgsNull;
+
+// Used only for host code paths
+using CclCommandDestArgs = std::variant<UnicastCommandDestArgs, MulticastCommandDestArgs, LocalOnlyCommandDestArgs>;
+
+enum CclCommandDestType : uint8_t {
+    CHIP_UNICAST = tt::fabric::CHIP_UNICAST,
+    CHIP_MULTICAST = tt::fabric::CHIP_MULTICAST,
+    CHIP_LOCAL_ONLY = 2
+};
+
 struct CclCommandHeader {
-    CclCommandCode code = CclCommandCode::INVALID;
+    CclCommandCode code : 6;
+    CclCommandDestType dest_type : 2;
 
     // For the time being we have a dedicated arg_count because we assume
     // we may save args/tensor info from previous command. Up to command sequence
     // generator to make sure any fields/args not explicitly listed are correct from prior command
     uint8_t arg_count : 4;
-    uint8_t reserved1;
-    uint8_t reserved2;
+    union {
+        DestTypeArgsNull null;
+        UnicastCommandDestArgs unicast;
+        MulticastCommandDestArgs multicast;
+        LocalOnlyCommandDestArgs local_only;
+    } command_dest_args;
+
+    CclCommandHeader() : code(CclCommandCode::INVALID), dest_type(CclCommandDestType::CHIP_LOCAL_ONLY), arg_count(0) {}
+    CclCommandHeader(CclCommandCode code, CclCommandDestArgs const &args, uint8_t arg_count) : code(code), arg_count(arg_count) {
+        if (std::holds_alternative<UnicastCommandDestArgs>(args)) {
+            command_dest_args.unicast = std::get<UnicastCommandDestArgs>(args);
+            dest_type = CclCommandDestType::CHIP_UNICAST;
+        } else if (std::holds_alternative<MulticastCommandDestArgs>(args)) {
+            command_dest_args.multicast = std::get<MulticastCommandDestArgs>(args);
+            dest_type = CclCommandDestType::CHIP_MULTICAST;
+        } else if (std::holds_alternative<LocalOnlyCommandDestArgs>(args)) {
+            command_dest_args.local_only = std::get<LocalOnlyCommandDestArgs>(args);
+            dest_type = CclCommandDestType::CHIP_LOCAL_ONLY;
+        }
+    }
+    CclCommandHeader(CclCommandCode code, MulticastCommandDestArgs const &multicast_args, uint8_t arg_count) : code(code), dest_type(CclCommandDestType::CHIP_MULTICAST), arg_count(arg_count) {
+        command_dest_args.multicast = multicast_args;
+    }
+    CclCommandHeader(CclCommandCode code, LocalOnlyCommandDestArgs const &local_only_args, uint8_t arg_count) : code(code), dest_type(CclCommandDestType::CHIP_LOCAL_ONLY), arg_count(arg_count) {
+        command_dest_args.local_only = local_only_args;
+    }
 
     static CclCommandHeader from_uint32(uint32_t const& cmd_header) {
         CclCommandHeader decoded;
@@ -262,6 +316,17 @@ struct CclCommandHeader {
     uint32_t to_uint32() const {
         return *reinterpret_cast<uint32_t const*>(this);
     }
+
+    UnicastCommandDestArgs get_unicast_dest_args() const {
+        return command_dest_args.unicast;
+    }
+    MulticastCommandDestArgs get_multicast_dest_args() const {
+        return command_dest_args.multicast;
+    }
+    LocalOnlyCommandDestArgs get_local_only_dest_args() const {
+        return command_dest_args.local_only;
+    }
+
 };
 static_assert(sizeof(CclCommandHeader) == sizeof(uint32_t));
 

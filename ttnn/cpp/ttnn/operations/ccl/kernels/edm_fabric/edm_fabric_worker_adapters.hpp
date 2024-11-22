@@ -23,6 +23,9 @@ struct WorkerToFabricEdmSender{
     static constexpr uint32_t close_connection_value = 0;
 
     WorkerToFabricEdmSender () : worker_sem_addr(nullptr) {}
+    // WorkerToFabricEdmSender (WorkerToFabricEdmSender&&) = default;
+    // WorkerToFabricEdmSender (const WorkerToFabricEdmSender&) = default;
+    // WorkerToFabricEdmSender& operator=(const WorkerToFabricEdmSender&) = default;
 
     template <ProgrammableCoreType my_core_type>
     static WorkerToFabricEdmSender build_from_args(std::size_t &arg_idx) {
@@ -182,7 +185,7 @@ struct WorkerToFabricEdmSender{
     size_t edm_connection_handshake_l1_addr;
     size_t edm_worker_location_info_addr;
     size_t edm_buffer_index_addr;
-    volatile uint32_t * const worker_sem_addr;
+    volatile uint32_t * worker_sem_addr;
     std::size_t edm_buffer_base_addr;
     std::size_t num_buffers_per_channel;
     std::size_t last_buffer_index;
