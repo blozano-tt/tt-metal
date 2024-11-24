@@ -474,7 +474,7 @@ bool RunLoopbackTest(
 void generate_multi_input_test_worker_reader_kernel(
     Program& program,
     std::vector<size_t> const& cb_indices,
-    std::vector<Tensor*> const& tensors,
+    std::vector<const Tensor*> const& tensors,
     Device* device,
     uint32_t page_size,
     CoreRangeSet const& worker_core_range,

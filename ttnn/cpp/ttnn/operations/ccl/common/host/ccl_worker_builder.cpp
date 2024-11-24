@@ -224,16 +224,16 @@ void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSli
 
 KernelHandle generate_multi_command_stream_kernel_ct_args(
     Program& program,
-    std::vector<size_t> const& cb_indices,
-    std::vector<Tensor*> const& tensors,
+    std::vector<size_t> const& cb_indices, // TODO: move to RT arg
+    std::vector<const Tensor*> const& tensors,
     CoreRangeSet const& worker_core_range,
     DataMovementConfig datamovement_kernel_config
 ) {
     if (tensors[0]->is_sharded()) {
-        datamovement_kernel_config.defines["IN0_SHARDED_MEM_LAYOUT"] = "1";
+        datamovement_kernel_config.defines["TENSOR0_SHARDED_MEM_LAYOUT"] = "1";
     }
     if (tensors.size() > 1 && tensors[1]->is_sharded()) {
-        datamovement_kernel_config.defines["IN1_SHARDED_MEM_LAYOUT"] = "1";
+        datamovement_kernel_config.defines["TENSOR1_SHARDED_MEM_LAYOUT"] = "1";
     }
     if (tensors.size() == 1) {
         // single input so we need to disable the second one
@@ -271,12 +271,17 @@ KernelHandle generate_multi_command_stream_kernel_ct_args(
     return sender_worker_reader_kernel;
 }
 
+void generate_rt_args_from_low_level_host_ccl_commands(std::vector<ttnn::ccl::cmd::CclCommandArgs> const& commands, std::vector<uint32_t>& rt_args_out) {
+    // for (auto const& command : commands) {
+
+}
+
 
 void generate_multi_command_stream_kernel_rt_args(
     Program& program,
     KernelHandle kernel_id,
     std::vector<size_t> const& cb_ids,
-    std::vector<Tensor*> const& tensors,
+    std::vector<const Tensor*> const& tensors,
     Device* device,
     uint32_t page_size,                // TODO: get from tensors
     CoreRangeSet const& worker_core_range,

@@ -1,0 +1,153 @@
+// SPDX-FileCopyrightText: © 2024 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_host_commands.hpp"
+
+#include <variant>
+namespace ttnn::ccl::cmd {
+
+// This file defines commands that are resolved on a per worker level. This is the lowest level of
+// command description (Intermediate Representation if you will) before being lowered directly to
+// Ccl Command Process KernelCommands
+
+namespace uops {
+
+CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb(
+    ttnn::ccl::cmd::CclCommandTensor const& slice, size_t cb_id) {
+    return CclHostLowLevelWorkerCommand{
+        CclCommandCode::STREAM_TENSOR_TO_CB,
+        slice,
+        // At the moment, we don't support switching tensors from within a command stream
+        // so we set none because we assume the command stream is fixed/assigned to a given tensor
+        // based on order:
+        // - Command stream 0: tensor 0
+        // - Command stream 1: tensor 1
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID,
+        ttnn::ccl::cmd::CclCommandAddrCircularBufferId{cb_id},
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
+        ttnn::ccl::cmd::CclCommandDestArgs()};
+};
+
+CclHostLowLevelWorkerCommand build_local_write_cb_to_tensor_slice(
+    ttnn::ccl::cmd::CclCommandTensor const& slice, size_t cb_id) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::STREAM_CB_TO_TENSOR,
+        ttnn::ccl::cmd::CclCommandArgs(slice),
+        ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID,
+        ttnn::ccl::cmd::CclCommandAddrCircularBufferId{cb_id},
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
+        ttnn::ccl::cmd::CclCommandDestArgs());
+}
+
+CclHostLowLevelWorkerCommand build_fabric_write_cb_to_tensor_slice(
+    ttnn::ccl::cmd::CclCommandTensor const& slice,
+    size_t cb_id,
+    std::variant<UnicastCommandDestArgs, MulticastCommandDestArgs> const& dest_args) {
+    auto const dest_type = std::visit(
+        [](auto const& arg) -> CclCommandDestType {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, UnicastCommandDestArgs>) {
+                return CclCommandDestType::CHIP_UNICAST;
+            } else if constexpr (std::is_same_v<T, MulticastCommandDestArgs>) {
+                return CclCommandDestType::CHIP_MULTICAST;
+            }
+        },
+        dest_args);
+    auto dest_args_variant = std::visit(
+        [](auto const& arg) -> ttnn::ccl::cmd::CclCommandDestArgs {
+            using T = std::decay_t<decltype(arg)>;
+            if constexpr (std::is_same_v<T, UnicastCommandDestArgs>) {
+                return ttnn::ccl::cmd::UnicastCommandDestArgs(arg);
+            } else if constexpr (std::is_same_v<T, MulticastCommandDestArgs>) {
+                return ttnn::ccl::cmd::MulticastCommandDestArgs(arg);
+            }
+        },
+        dest_args);
+
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::STREAM_CB_TO_TENSOR,
+        ttnn::ccl::cmd::CclCommandArgs(slice),
+        // src
+        ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID,
+        ttnn::ccl::cmd::CclCommandAddrCircularBufferId{cb_id},
+
+        // dest
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
+
+        dest_type,
+        dest_args_variant);
+}
+
+CclHostLowLevelWorkerCommand build_local_semaphore_wait(size_t semaphore_id, size_t value) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::WAIT_VALUE,
+        ttnn::ccl::cmd::CclCommandArgs(std::in_place_type<ttnn::ccl::cmd::CclCommandWaitValue>, value),
+        ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID,
+        ttnn::ccl::cmd::CclCommandAddrSemaphoreId{semaphore_id},
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
+        ttnn::ccl::cmd::CclCommandDestArgs());
+}
+
+CclHostLowLevelWorkerCommand build_local_semaphore_inc(size_t semaphore_id, size_t value) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::ATOMIC_INC,
+        ttnn::ccl::cmd::CclCommandArgs(std::in_place_type<ttnn::ccl::cmd::CclCommandAtomicInc>, value),
+        // src
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        // dest
+        ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID,
+        ttnn::ccl::cmd::CclCommandAddrSemaphoreId{semaphore_id},
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeLocal(),
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
+        ttnn::ccl::cmd::CclCommandDestArgs());
+}
+
+CclHostLowLevelWorkerCommand build_fabric_multicast_semaphore_inc(
+    CclCommandAddrSemaphoreId const& semaphore_dest_args,
+    CclCommandAtomicInc const& increment_args,
+    size_t dest_noc0_x,
+    size_t dest_noc0_y,
+    MulticastCommandDestArgs const& multicast_args) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::ATOMIC_INC,
+        ttnn::ccl::cmd::CclCommandArgs(std::in_place_type<ttnn::ccl::cmd::CclCommandAtomicInc>, increment_args),
+
+        // src
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+
+        // dest
+        ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID,
+        semaphore_dest_args,
+
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::NOC_XY,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY{dest_noc0_x, dest_noc0_y},
+
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST,
+        ttnn::ccl::cmd::MulticastCommandDestArgs(multicast_args));
+}
+
+}  // namespace uops
+
+}  // namespace ttnn::ccl::cmd

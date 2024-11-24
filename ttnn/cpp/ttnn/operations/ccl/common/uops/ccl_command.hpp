@@ -37,6 +37,8 @@ struct CclCommandTensor {
     Shape4D<uint32_t> tensor_slice_offset;
     Shape4D<uint32_t> worker_start_offset_in_slice;
     uint32_t worker_pages_per_slice;
+
+    // CclCommandTensor(CclCommandTensor const& rhs) = default;
 };
 
 template <CclCommandArgCode code>  struct command_arg_field                                         {  using type = std::nullptr_t; };
@@ -228,6 +230,63 @@ using worker_start_offset_command_arg_t = CclCommandArg<CclCommandArgCode::SET_W
 using worker_pages_command_arg_t = CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>;
 using full_tensor_command_arg_t = CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>;
 
+enum class CclCommandAddrType : uint8_t {
+    SEMAPHORE_ID,
+    CIRCULAR_BUFFER_ID,
+    ABSOLUTE_ADDRESS,
+    RELATIVE_ADDRESS,
+
+    // Useful for inline commands (read/write, atomic inc)
+    NONE
+};
+struct CclCommandAddrSemaphoreId {
+    uint32_t semaphore_id;
+};
+struct CclCommandAddrCircularBufferId {
+    uint32_t circular_buffer_id;
+};
+struct CclCommandAddrAbsoluteAddress {
+    uint32_t absolute_address;
+};
+struct CclCommandAddrRelativeAddress {
+    uint32_t relative_address;
+};
+struct CclCommandAddrNone {
+};
+
+using CclCommandAddrArgs = std::variant<
+    CclCommandAddrSemaphoreId,
+    CclCommandAddrCircularBufferId,
+    CclCommandAddrAbsoluteAddress,
+    CclCommandAddrRelativeAddress,
+    CclCommandAddrNone>;
+
+enum class CclCommandCoreDescriptorType : uint8_t {
+    // Temporary since at the moment, tensor commands have their source/dest type implied
+    // by the command stream index - the info is all off the addrgen
+    ADDRGEN,
+    LOCAL,
+    NOC_XY,
+    RECTANGLE
+    // Future types may include: list, rectangle_list, etc.
+};
+struct CclCommandCoreDescriptorTypeAddrgen {
+};
+struct CclCommandCoreDescriptorTypeLocal {
+};
+struct CclCommandCoreDescriptorTypeNocXY {
+    uint8_t x;
+    uint8_t y;
+};
+// unused atm
+struct CclCommandCoreDescriptorTypeRectangle {
+    uint8_t corner_x;
+    uint8_t corner_y;
+    uint8_t width;
+    uint8_t height;
+};
+using CclCommandCoreDescriptorArgs = std::variant<CclCommandCoreDescriptorTypeAddrgen, CclCommandCoreDescriptorTypeLocal, CclCommandCoreDescriptorTypeNocXY, CclCommandCoreDescriptorTypeRectangle>;
+
 // A command is composed of one or more arguments
 // This enum specifies the high level command
 // Future commands are to be added and will enable
@@ -237,15 +296,49 @@ enum class CclCommandCode : uint8_t {
     STREAM_TENSOR_TO_CB = 0,
     STREAM_CB_TO_TENSOR = 1,
     STREAM_EDM_TO_TENSOR, // TODO: rename uses of to the above
+
+    WAIT_VALUE,
+
+    // value, wrap, dest_type, dest_addr_info
+    ATOMIC_INC,
+
+    RAW_INLINE_READ_BYTES,
+    RAW_INLINE_WRITE_BYTES,
+
+    // Behaviour reading/writing to CBs still a little unclear
+    // This mode isn't actually supported yet
+    RAW_READ_BYTES,
+    RAW_WRITE_BYTES,
+
     INVALID
 };
-
-
-struct DestTypeArgsNull {
-    uint8_t reserved1;
-    uint8_t reserved2;
+using CclCommandStreamTensorSlice = CclCommandTensor;
+using CclCommandStreamTensorToCB = CclCommandStreamTensorSlice;
+using CclCommandStreamCBToTensor = CclCommandStreamTensorSlice;
+struct CclCommandWaitValue {
+    uint32_t target_value;
 };
-static_assert(sizeof(DestTypeArgsNull) == 2);
+struct CclCommandAtomicInc {
+    uint32_t value;
+    uint32_t wrap_value;
+};
+struct CclCommandInlineReadWrite {
+    uint32_t value;
+};
+struct CclCommandReadWrite {
+    uint32_t size_bytes;
+};
+using CclCommandArgs = std::variant<const CclCommandTensor, const CclCommandStreamTensorSlice, const CclCommandStreamTensorToCB, const CclCommandStreamCBToTensor, const CclCommandWaitValue, const CclCommandAtomicInc, const CclCommandInlineReadWrite, const CclCommandReadWrite>;
+
+
+enum CclCommandDestType : uint8_t {
+    CHIP_UNICAST = tt::fabric::CHIP_UNICAST,
+    CHIP_MULTICAST = tt::fabric::CHIP_MULTICAST,
+    CHIP_LOCAL_ONLY = 2
+};
+struct DestTypeArgsNull {
+};
+static_assert(sizeof(DestTypeArgsNull) <= 2);
 struct UnicastCommandDestArgs {
     uint8_t distance_in_hops;
     bool is_forward_direction;
@@ -259,10 +352,8 @@ using LocalOnlyCommandDestArgs = DestTypeArgsNull;
 // Used only for host code paths
 using CclCommandDestArgs = std::variant<UnicastCommandDestArgs, MulticastCommandDestArgs, LocalOnlyCommandDestArgs>;
 
-enum CclCommandDestType : uint8_t {
-    CHIP_UNICAST = tt::fabric::CHIP_UNICAST,
-    CHIP_MULTICAST = tt::fabric::CHIP_MULTICAST,
-    CHIP_LOCAL_ONLY = 2
+namespace v2 {
+
 };
 
 struct CclCommandHeader {

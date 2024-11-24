@@ -43,6 +43,14 @@ constexpr Layout tensor1_page_layout = static_cast<Layout>(get_compile_time_arg_
 constexpr uint32_t cb1_id = get_compile_time_arg_val(7);
 #endif
 
+// TODO: COMMONIZE WITH THE ONE IN `ccl_send_writer.cpp`
+std::pair<WorkerXY, uint32_t> get_noc_address_components(uint64_t noc_addr) {
+    const size_t bank_addr = noc_addr & 0xFFFFFFFF;
+    const size_t noc_x = (noc_addr >> NOC_ADDR_LOCAL_BITS) & ((1 << NOC_ADDR_NODE_ID_BITS) - 1);
+    const size_t noc_y = (noc_addr >> (NOC_ADDR_LOCAL_BITS + NOC_ADDR_NODE_ID_BITS)) & ((1 << NOC_ADDR_NODE_ID_BITS) - 1);
+    return {WorkerXY(noc_x, noc_y), bank_addr};
+}
+
 struct sharded_addrgen_fields {
     bool is_sharded = false;
     uint32_t tensor_shard_grid_height = 0;
@@ -54,7 +62,7 @@ struct sharded_addrgen_fields {
     bool tensor_shard_grid_transposed = 0;
 };
 
-#ifdef IN0_SHARDED_MEM_LAYOUT
+#ifdef TENSOR0_SHARDED_MEM_LAYOUT
   #ifndef SINGLE_INPUT_MODE
 // TWO INPUT MODE
 constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {
@@ -87,8 +95,8 @@ constexpr sharded_addrgen_fields in0_sharded_addrgen_fields = {
 
 
 #ifndef SINGLE_INPUT_MODE
-#if defined(IN1_SHARDED_MEM_LAYOUT)
-#if defined(IN0_SHARDED_MEM_LAYOUT)
+#if defined(TENSOR1_SHARDED_MEM_LAYOUT)
+#if defined(TENSOR0_SHARDED_MEM_LAYOUT)
 constexpr sharded_addrgen_fields in1_sharded_addrgen_fields = {
     true,
     get_compile_time_arg_val(15),
@@ -175,10 +183,30 @@ struct wrapped_worker_slice_read_context {
     shape_t global_offset;
     uint32_t curr_tile_id = 0;
     uint32_t offset_into_worker_slice = 0;
+    size_t semaphore_id = 0;
 };
 // using cmd_specific_context = std::variant<wrapped_worker_slice_read_context>;
+struct local_sem_change_context {
+    uint32_t address = 0;
+    uint32_t value = 0;
+};
+using local_sem_wait_context = local_sem_change_context;
+using local_atomic_inc_context = local_sem_change_context;
+struct remote_sem_change_context {
+    uint32_t noc_addr = 0;
+    uint32_t value = 0;
+    uint16_t dest_noc0_x = 0;
+    uint16_t dest_noc0_y = 0;
+};
+using remote_sem_wait_context = remote_sem_change_context;
+using remote_atomic_inc_context = remote_sem_change_context;
+
 union cmd_specific_context {
     wrapped_worker_slice_read_context wrapped_worker_slice_read_ctx;
+
+    // sem wait and atomic inc
+    local_sem_change_context local_sem_ctx;
+    remote_sem_change_context remote_sem_ctx;
     cmd_specific_context() {}
 };
 
@@ -259,6 +287,7 @@ struct command_context_t final {
     ttnn::ccl::cmd::CclCommandTensor command_tensor;
     ttnn::ccl::cmd::CclCommandHeader current_cmd_header;
     Addrgen &tensor_addrgen;
+    size_t packet_header_buffer_addr = 0;
     size_t command_idx = 0;
     size_t num_commands = 0;
     size_t arg_idx = 0;
@@ -307,12 +336,100 @@ struct command_context_t final {
                     curr_tile_id
                 };
             } break;
+            case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
+                if (current_cmd_header.dest_type != ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY) {
+                    // TODO
+                    auto addr = get_arg_val<uint32_t>(arg_idx++);
+                    auto value = get_arg_val<uint32_t>(arg_idx++);
+                    auto dest_noc_xy = WorkerXY::from_uint32(get_arg_val<uint32_t>(arg_idx++));
+                    cmd_specific_ctx.remote_sem_ctx = remote_atomic_inc_context{
+                        addr,
+                        value,
+                        dest_noc_xy.x,
+                        dest_noc_xy.y
+                    };
+                } else {
+                    // TODO
+                    cmd_specific_ctx.local_sem_ctx = local_sem_change_context{
+                        get_arg_val<uint32_t>(arg_idx++), //address,
+                        get_arg_val<uint32_t>(arg_idx++) //value
+                    };
+                }
+                break;
+            case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
+                break;
             default:
                 DPRINT << "OOPS\n";
                 ASSERT(false);
         }
     }
 };
+
+template <typename Addrgen>
+FORCE_INLINE void try_advance_local_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
+    auto const& context = cmd_ctx.cmd_specific_ctx.remote_sem_ctx;
+    bool is_remote_atomic_inc_over_fabric = cmd_ctx.command_requires_fabric();
+
+    // PROBLEM: this is local atomic increment but we are implementing the fabric
+    // atomic increment too. Should it be here - or should it be separate
+    if (is_remote_atomic_inc_over_fabric) {
+        // For now, we won't skip if we are waiting for space from fabric
+        // since we assume the other command stream will need to wait anyways
+        bool can_write_into_fabric = true;
+        if (!can_write_into_fabric) {
+            return;
+        }
+
+        ASSERT(cmd_ctx.packet_header_buffer_addr != 0);
+        auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(cmd_ctx.packet_header_buffer_addr);
+        pkt_hdr.to_atomic_inc().
+            to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
+                    context.noc_addr, sizeof(uint32_t), static_cast<uint8_t>(context.dest_noc0_x), static_cast<uint8_t>(context.dest_noc0_y)
+                });
+
+        switch (cmd_ctx.current_cmd_header.dest_type) {
+            case ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST: {
+                pkt_hdr.to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops});
+
+                auto& fabric_connection = cmd_ctx.current_cmd_header.get_unicast_dest_args().is_forward_direction ? cmd_ctx.fabric_connection.get_forward_connection() : cmd_ctx.fabric_connection.get_backward_connection();
+                fabric_connection.send_payload_flush_blocking_from_address(cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
+            } break;
+            case ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST: {
+                const auto mcast_args = cmd_ctx.current_cmd_header.get_multicast_dest_args();
+                if (cmd_ctx.fabric_connection.has_forward_connection()) {
+                    pkt_hdr.to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{
+                        1, static_cast<uint8_t>(mcast_args.num_targets_forward_direction)});
+
+                    cmd_ctx.fabric_connection.get_forward_connection().send_payload_flush_blocking_from_address(
+                        cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
+                }
+
+                // Write the mcast packet (backward)
+                if (cmd_ctx.fabric_connection.has_backward_connection()) {
+                    pkt_hdr.to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{
+                        1, static_cast<uint8_t>(mcast_args.num_targets_backward_direction)});
+                    cmd_ctx.fabric_connection.get_backward_connection().wait_for_empty_write_slot();
+                    cmd_ctx.fabric_connection.get_backward_connection().send_payload_non_blocking_from_address(cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
+                }
+
+                uint64_t dest_noc_addr = get_noc_addr(context.dest_noc0_x, context.dest_noc0_y, context.noc_addr);
+                noc_semaphore_inc(dest_noc_addr, context.value);
+
+            } break;
+
+            default: {
+                ASSERT(false);
+            } break;
+        };
+
+    } else {
+        // TODO: implement local atomic inc
+        uint64_t dest_noc_addr = get_noc_addr(context.dest_noc0_x, context.dest_noc0_y, context.noc_addr);
+        noc_semaphore_inc(dest_noc_addr, context.value);
+    }
+}
+
+
 
 
 template <tt::tt_metal::TensorMemoryLayout TENSOR_LAYOUT, tt::tt_metal::Layout MEM_LAYOUT,typename Addrgen>
@@ -378,15 +495,6 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
     cb_push_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
 }
 
-// TODO: COMMONIZE WITH THE ONE IN `ccl_send_writer.cpp`
-std::pair<WorkerXY, uint32_t> get_noc_address_components(uint64_t noc_addr) {
-    const size_t bank_addr = noc_addr & 0xFFFFFFFF;
-    const size_t noc_x = (noc_addr >> NOC_ADDR_LOCAL_BITS) & ((1 << NOC_ADDR_NODE_ID_BITS) - 1);
-    const size_t noc_y = (noc_addr >> (NOC_ADDR_LOCAL_BITS + NOC_ADDR_NODE_ID_BITS)) & ((1 << NOC_ADDR_NODE_ID_BITS) - 1);
-    return {WorkerXY(noc_x, noc_y), bank_addr};
-}
-
-
 
 template <typename Addrgen>
 FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
@@ -394,7 +502,6 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
     command_context_t<Addrgen> &cmd_ctx,
     wrapped_worker_slice_read_context &cmd_specific_ctx,
     size_t &l1_read_addr,
-    // uint32_t page_size,
     size_t contig_pages_advanced
 ) {
     const size_t payload_size_bytes = contig_pages_advanced * cmd_ctx.page_size;
@@ -407,17 +514,17 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
     // TODO: MAKE SURE `dest_noc_xy` is noc0 based
     size_t packet_send_size_bytes = payload_size_bytes + sizeof(tt::fabric::PacketHeader);
 
+    auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(l1_read_addr);
+    pkt_hdr.to_write()
+        .to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
+            dest_addr, packet_send_size_bytes, static_cast<uint8_t>(dest_noc_xy.x), static_cast<uint8_t>(dest_noc_xy.y)
+        });
     switch (cmd_ctx.current_cmd_header.dest_type) {
         case ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST: {
             const auto unicast_args = cmd_ctx.current_cmd_header.get_unicast_dest_args();
             auto &fabric_connection = unicast_args.is_forward_direction ? cmd_ctx.fabric_connection.get_forward_connection() : cmd_ctx.fabric_connection.get_backward_connection();
 
-            auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(l1_read_addr);
-            pkt_hdr.to_write()
-                .to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{unicast_args.distance_in_hops})
-                .to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
-                    dest_addr, packet_send_size_bytes, static_cast<uint8_t>(dest_noc_xy.x), static_cast<uint8_t>(dest_noc_xy.y)
-                });
+            pkt_hdr.to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{unicast_args.distance_in_hops});
             fabric_connection.wait_for_empty_write_slot();
             fabric_connection.send_payload_flush_blocking_from_address(l1_read_addr, packet_send_size_bytes);
 
@@ -425,24 +532,14 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
         case ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST: {
             const auto mcast_args = cmd_ctx.current_cmd_header.get_multicast_dest_args();
             if (cmd_ctx.fabric_connection.has_forward_connection()) {
-                auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(l1_read_addr);
-                pkt_hdr.to_write()
-                    .to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(mcast_args.num_targets_forward_direction)})
-                    .to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
-                        dest_addr, packet_send_size_bytes, static_cast<uint8_t>(dest_noc_xy.x), static_cast<uint8_t>(dest_noc_xy.y)
-                    });
+                pkt_hdr.to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(mcast_args.num_targets_forward_direction)});
                 cmd_ctx.fabric_connection.get_forward_connection().wait_for_empty_write_slot();
                 cmd_ctx.fabric_connection.get_forward_connection().send_payload_flush_blocking_from_address(l1_read_addr, packet_send_size_bytes);
             }
 
             // Write the mcast packet (backward)
             if (cmd_ctx.fabric_connection.has_backward_connection()) {
-                auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(l1_read_addr);
-                pkt_hdr.to_write()
-                    .to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(mcast_args.num_targets_backward_direction)})
-                    .to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
-                        dest_addr, packet_send_size_bytes, static_cast<uint8_t>(dest_noc_xy.x), static_cast<uint8_t>(dest_noc_xy.y)
-                    });
+                pkt_hdr.to_chip_multicast(tt::fabric::MulticastRoutingCommandHeader{1, static_cast<uint8_t>(mcast_args.num_targets_backward_direction)});
                 cmd_ctx.fabric_connection.get_backward_connection().wait_for_empty_write_slot();
                 cmd_ctx.fabric_connection.get_backward_connection().send_payload_non_blocking_from_address(l1_read_addr, packet_send_size_bytes);
             }
@@ -575,8 +672,16 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
         case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
             try_advance_write_tensor_from_cb<TENSOR_LAYOUT, MEM_LAYOUT>(cmd_ctx);
             break;
+
+        case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
+            try_advance_local_atomic_inc(cmd_ctx);
+            break;
+        case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
+            // Nothing to actively do to advance - just needs to wait for completion
+            break;
         default:
             ASSERT(false);
+            break;
     };
 
     // Advance to next command index
@@ -588,8 +693,19 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
                 cmd_ctx.complete_current_command();
             }
             break;
+
+        case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
+                cmd_ctx.complete_current_command();
+            break;
+        case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
+            if (*reinterpret_cast<volatile uint32_t*>(cmd_ctx.cmd_specific_ctx.local_sem_ctx.address) == cmd_ctx.cmd_specific_ctx.local_sem_ctx.value) {
+                DPRINT << "Completing command\n";
+                cmd_ctx.complete_current_command();
+            }
+            break;
         default:
             ASSERT(false);
+            break;
     };
 }
 

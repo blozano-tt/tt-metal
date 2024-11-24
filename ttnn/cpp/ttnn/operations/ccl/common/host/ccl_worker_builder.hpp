@@ -44,13 +44,14 @@ void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice
 void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 
 
+// Helper functions for building command processing datamovement kernels
 // TODO: Bundle into command bundle per command stream to cut down
 //       on args and improve usability
 void generate_multi_command_stream_kernel_rt_args(
     Program& program,
     KernelHandle kernel_id,
     std::vector<size_t> const& cb_ids,
-    std::vector<Tensor*> const& tensors,
+    std::vector<const Tensor*> const& tensors,
     Device* device,
     uint32_t page_size,                // TODO: get from tensors
     CoreRangeSet const& worker_core_range,
@@ -65,10 +66,27 @@ void generate_multi_command_stream_kernel_rt_args(
 KernelHandle generate_multi_command_stream_kernel_ct_args(
     Program& program,
     std::vector<size_t> const& cb_indices,
-    std::vector<Tensor*> const& tensors,
+    std::vector<const Tensor*> const& tensors,
     CoreRangeSet const& worker_core_range,
     DataMovementConfig datamovement_kernel_config
 );
+
+// Maybe not the right place for this - re-evaluate
+// Generates the kernel that allows async-tensor-mode CCLs to run in synchronous mode such that
+// they will wait for all outstanding writes to complete before completing the CCL on any given chip
+// to avoid races because, generally speaking, async mode for CCLs requires the consumer ops to support
+// async tensors.
+//
+// Async tensor mode doesn't require that the producer of a tensor wait for the tensor to be fully populated
+// before terminating; instead that responsibility is left to the consumer. This can be advantageous because it
+// a) Allows dispatch overheads to be partly or fully hidden
+// b) Allows producer and consumer ops to more natively overlap execution
+void build_sync_kernels(
+    Device *device,
+    tt::tt_metal::Program& program,
+    ccl::SyncModeSpec const& sync_details,
+    bool terminate_fabric,
+    ccl::EdmLineFabricOpInterface& fabric_interface);
 
 struct CCLWorkerArgBuilder {
     CCLWorkerArgBuilder (
