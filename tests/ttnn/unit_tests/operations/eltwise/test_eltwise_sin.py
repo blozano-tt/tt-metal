@@ -27,11 +27,14 @@ def run_eltwise_sin_tests(
 
     try:
         # get ref result
-        ref_value = torch.sin(x)
+        tt_input = ttnn.from_torch(x, dtype=dtype[0], layout=ttnn.TILE_LAYOUT, device=device)
+        torch_input = ttnn.to_torch(tt_input).to(torch.bfloat16)
+        if dtype[0] == ttnn.bfloat16:
+            ref_value = torch.sin(x)
+        else:
+            ref_value = torch.sin(torch_input)
 
-        x = ttnn_ops.setup_ttnn_tensor(x, device, dlayout[0], in_mem_config[0], dtype[0])
-
-        tt_result = ttnn.sin(x)
+        tt_result = ttnn.sin(tt_input)
         tt_result = ttnn_ops.ttnn_tensor_to_torch(tt_result, output_mem_config)
 
     except Exception as e:
@@ -41,7 +44,7 @@ def run_eltwise_sin_tests(
 
     assert len(tt_result.shape) == len(ref_value.shape)
     assert tt_result.shape == ref_value.shape
-    assert_with_pcc(ref_value, tt_result, 0.99)
+    assert_with_pcc(ref_value, tt_result, 0.999)
 
 
 test_sweep_args = [
