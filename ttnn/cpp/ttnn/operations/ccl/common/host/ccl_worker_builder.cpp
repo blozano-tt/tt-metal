@@ -459,6 +459,7 @@ size_t generate_ccl_address_info_command_args(
             auto const& circular_buffer_id = std::get<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second);
             header.inline_value2 = circular_buffer_id.circular_buffer_id;
         } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrNone>(current_addr_type_args.second)) {
+            header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::NONE);
             // do nothing
         } else {
             TT_THROW("Unsupported address type: {}", static_cast<int>(current_addr_type_args.first));
