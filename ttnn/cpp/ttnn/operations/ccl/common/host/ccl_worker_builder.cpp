@@ -342,7 +342,8 @@ size_t generate_ccl_wait_value_command_args(
     hdr.inline_value0 = static_cast<uint8_t>(true);
     hdr.inline_value1 = wait_value_args.target_value;
     args_out.push_back(hdr.to_uint32());
-    log_trace(tt::LogOp, "Emitting header only for for wait_value field");
+    log_trace(tt::LogOp, "Emitting header only for for wait_value field. header.code={}, .inline_val0={}, .inline_val1={}",
+        static_cast<int>(hdr.code), hdr.inline_value0, hdr.inline_value1);
     // args_out.resize(args_out.size() + ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words());
     // auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
     // log_trace(tt::LogOp, "Emitting {} args for target_value field", num_words_for_args);
@@ -368,7 +369,8 @@ size_t generate_ccl_atomic_inc_command_args(
 
     // args_out.resize(args_out.size() + ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words());
     // auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
-    log_trace(tt::LogOp, "Emitting header only for for atomic_inc field");
+    log_trace(tt::LogOp, "Emitting header only for for atomic_inc field. header.code={}, .inline_val0={}, .inline_val1={}",
+        static_cast<int>(hdr.code), hdr.inline_value0, hdr.inline_value1);
     // log_trace(tt::LogOp, "Emitting {} args for atomic_inc field", num_words_for_args);
     // static_assert(ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words() == 2);
 
@@ -459,11 +461,15 @@ size_t generate_ccl_address_info_command_args(
             auto const& circular_buffer_id = std::get<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second);
             header.inline_value2 = circular_buffer_id.circular_buffer_id;
         } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrNone>(current_addr_type_args.second)) {
+            log_trace(tt::LogOp, "Emitting {} args for NONE addr field at index {}", 1, header_index);
+            header.inline_value0 = src_dest_type;
             header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::NONE);
             // do nothing
         } else {
             TT_THROW("Unsupported address type: {}", static_cast<int>(current_addr_type_args.first));
         }
+        log_trace(tt::LogOp, "\theader.code={}, .inline_val0={}, .inline_val1={}, .inline_val2={}",
+            static_cast<int>(header.code), header.inline_value0, header.inline_value1, header.inline_value2);
         args_out[header_index] = header.to_uint32();
         num_ccl_command_args_added++;
     }
@@ -512,20 +518,48 @@ size_t generate_ccl_core_descriptor_info_command_args(
             auto const& rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second);
             args_out.push_back(rectangle.to_uint32());
         }
+        log_trace(tt::LogOp, "\theader.code={}, .inline_val0={}, .inline_val1={}, .inline_val2={}",
+            static_cast<int>(hdr.code), hdr.inline_value0, hdr.inline_value1, hdr.inline_value2);
         args_out[header_index] = hdr.to_uint32();
         num_ccl_command_args_added++;
     }
     return num_ccl_command_args_added;
 }
 
+void validate_ccl_command_dest_args(ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
+    bool valid =
+        std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args) ||
+        std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args) ||
+        std::holds_alternative<ttnn::ccl::cmd::LocalOnlyCommandDestArgs>(dest_args);
+    if (!valid) {
+        TT_THROW("Unsupported CCL command dest args. Expected one of UnicastCommandDestArgs, MulticastCommandDestArgs, or LocalOnlyCommandDestArgs");
+    }
+}
+void validate_ccl_command_dest_type(ttnn::ccl::cmd::CclCommandDestType dest_type) {
+    bool valid = dest_type == ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST ||
+                 dest_type == ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST ||
+                 dest_type == ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY;
+    if (!valid) {
+        TT_THROW("Unsupported CCL command dest type: {}", static_cast<int>(dest_type));
+    }
+}
+
+void validate_command(ttnn::ccl::cmd::CclHostLowLevelWorkerCommand const& command) {
+    validate_ccl_command_dest_type(command.fabric_transfer_type);
+    validate_ccl_command_dest_args(command.fabric_transfer_args);
+}
 
 void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream, std::vector<uint32_t>& rt_args_out) {
     std::optional<v2::TensorSlice> last_tensor_slice = std::nullopt;
     std::optional<std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs>> last_src_addr_type = std::nullopt;
     std::optional<std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs>> last_dest_addr_type = std::nullopt;
     std::optional<std::pair<ttnn::ccl::cmd::CclCommandCoreDescriptorType, ttnn::ccl::cmd::CclCommandCoreDescriptorArgs>> last_core_descriptor = std::nullopt;
+
+    log_trace(tt::LogOp, "Generating CCL command stream to kernel args, starting at index {}", rt_args_out.size());
+
     for (size_t i = 0; i < ccl_command_stream.size(); i++) {
         auto const& command = ccl_command_stream[i];
+        validate_command(command);
 
         // Set aside the placeholder rt arg for the command header
         const size_t command_header_rt_arg_index = rt_args_out.size();
@@ -594,7 +628,7 @@ void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclH
 
         // populate the fabric_transfer_type
         // Handled by header
-
+        log_trace(tt::LogOp, "Emitting command_header at index {}. code={}. fabric_transfer_type={}", command_header_rt_arg_index, command.command_code, command.fabric_transfer_type);
         rt_args_out[command_header_rt_arg_index] =
             static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandHeader::to_uint32(ttnn::ccl::cmd::CclCommandHeader{
                 command.command_code,
@@ -751,6 +785,8 @@ void generate_multi_input_command_stream_kernel_rt_args(
     // }
 
     for (size_t i = 0; i < num_command_streams; i++) {
+        // Update the command stream start arg index argument to point to here (i.e. where
+        // this command stream's commands will start)
         rt_args[command_stream_start_arg_indices[i]] = rt_args.size();
         generate_ccl_command_stream_to_kernel_args((*command_streams[i]), rt_args);
     }

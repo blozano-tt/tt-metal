@@ -546,10 +546,14 @@ void generate_multi_input_test_worker_reader_kernel(
     // make the termination command stream wait for a semaphore value (locally) that the other command stream
     // will set after it has finished.
     if (edm_termination_infos.has_value()) {
-        auto& fabric_teardown_command_stream = ccl_command_stream0;
         auto second_command_stream_done_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
-        ccl_command_stream1.push_back(build_local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1));
+
+        auto& fabric_teardown_command_stream = ccl_command_stream0;
         fabric_teardown_command_stream.push_back(build_local_semaphore_wait(second_command_stream_done_semaphore_id, 1));
+
+        auto& non_fabric_teardown_command_stream = ccl_command_stream1;
+        TT_FATAL(&fabric_teardown_command_stream != &non_fabric_teardown_command_stream, "The fabric teardown command stream and non-teardown command stream were mapped to the same command stream. Internal logic error.");
+        non_fabric_teardown_command_stream.push_back(build_local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1));
 
         for (auto const& edm_termination_info : edm_termination_infos.value()) {
             if (edm_termination_info.distance != 0) {

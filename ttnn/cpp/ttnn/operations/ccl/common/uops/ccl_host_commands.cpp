@@ -31,7 +31,7 @@ CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb(
         ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
-        ttnn::ccl::cmd::CclCommandDestArgs()};
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs()};
 };
 
 CclHostLowLevelWorkerCommand build_local_write_cb_to_tensor_slice(
@@ -46,7 +46,7 @@ CclHostLowLevelWorkerCommand build_local_write_cb_to_tensor_slice(
         ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
-        ttnn::ccl::cmd::CclCommandDestArgs());
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
 }
 
 CclHostLowLevelWorkerCommand build_fabric_write_cb_to_tensor_slice(
@@ -103,7 +103,7 @@ CclHostLowLevelWorkerCommand build_local_semaphore_wait(size_t semaphore_id, siz
         ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL,
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
-        ttnn::ccl::cmd::CclCommandDestArgs());
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
 }
 
 CclHostLowLevelWorkerCommand build_local_core_semaphore_inc(size_t semaphore_id, size_t value) {
@@ -119,7 +119,7 @@ CclHostLowLevelWorkerCommand build_local_core_semaphore_inc(size_t semaphore_id,
         ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL,
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeLocal(),
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
-        ttnn::ccl::cmd::CclCommandDestArgs());
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
 }
 
 CclHostLowLevelWorkerCommand build_local_chip_noc_absolute_address_semaphore_inc(
@@ -141,7 +141,7 @@ CclHostLowLevelWorkerCommand build_local_chip_noc_absolute_address_semaphore_inc
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY{dest_noc0_x, dest_noc0_y},
 
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
-        ttnn::ccl::cmd::CclCommandDestArgs());
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
 }
 
 CclHostLowLevelWorkerCommand build_fabric_multicast_semaphore_inc(

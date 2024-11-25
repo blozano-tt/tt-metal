@@ -461,12 +461,13 @@ void update_ccl_command(
                 auto addr_type = static_cast<ttnn::ccl::cmd::CclCommandAddrType>(command_arg_header.inline_value1);
                 auto& addr_info = src_dest_type == SRC_DEST_TYPE::SRC ? cmd_ctx.src_addr_info : cmd_ctx.dest_addr_info;
                 addr_info.addr_type = addr_type;
-                DPRINT << "Setting address info: " << (uint32_t)addr_type << "\n";
+                DPRINT << "Setting address info tp: " << (uint32_t)addr_type << "\n";
                 switch (addr_type) {
                     case ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID:
                         cmd_ctx.cb_id = command_arg_header.inline_value2;
                         break;
                     case ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID:
+                        DPRINT << "\tsemid: " << (uint32_t)command_arg_header.inline_value2 << "\n";
                         addr_info.address = get_semaphore(command_arg_header.inline_value2);
                         break;
                     case ttnn::ccl::cmd::CclCommandAddrType::NONE:
@@ -480,6 +481,8 @@ void update_ccl_command(
             case CclCommandArgCode::SET_CORE_DESCRIPTOR_INFO: {
                 cmd_ctx.core_desc_info.core_desc_type = static_cast<ttnn::ccl::cmd::CclCommandCoreDescriptorType>(command_arg_header.inline_value0);
                 switch (cmd_ctx.core_desc_info.core_desc_type) {
+                    case ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN:
+                        break;
                     case ttnn::ccl::cmd::CclCommandCoreDescriptorType::NOC_XY:
                         cmd_ctx.core_desc_info.core_desc_args.noc_unicast = ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY{
                             command_arg_header.inline_value1,
@@ -523,15 +526,17 @@ FORCE_INLINE void try_advance_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
         ASSERT(cmd_ctx.packet_header_buffer_addr != 0);
         auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(cmd_ctx.packet_header_buffer_addr);
         pkt_hdr.to_atomic_inc().
-            to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
-                    dest_bank_addr, sizeof(uint32_t), static_cast<uint8_t>(dest_noc0_x), static_cast<uint8_t>(dest_noc0_y)
+            to_noc_unicast_atomic_inc(tt::fabric::NocUnicastAtomicIncCommandHeader{
+                    dest_bank_addr, static_cast<uint16_t>(increment_value), 32, static_cast<uint8_t>(dest_noc0_x), static_cast<uint8_t>(dest_noc0_y)
                 });
 
+        cmd_ctx.fabric_connection.get_forward_connection().wait_for_empty_write_slot();
         switch (cmd_ctx.current_cmd_header.dest_type) {
             case ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST: {
                 pkt_hdr.to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops});
 
                 auto& fabric_connection = cmd_ctx.current_cmd_header.get_unicast_dest_args().is_forward_direction ? cmd_ctx.fabric_connection.get_forward_connection() : cmd_ctx.fabric_connection.get_backward_connection();
+                DPRINT << "fbrc sminc to x,y,addr,hops: " << (uint32_t)dest_noc0_x << ", " << (uint32_t)dest_noc0_y << ", " << (uint32_t)dest_bank_addr << ", " << (uint32_t)cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops << "\n";
                 fabric_connection.send_payload_flush_blocking_from_address(cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
             } break;
             case ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST: {
@@ -590,7 +595,7 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
     // Hack for now - we will eventually move to
     size_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::UnicastRoutingCommandHeader) : 0; // Fabric doesn't support reads, nor do current use cases expect/require this behaviour
 
-    DPRINT << "Advance tensor -> CB : " << (uint32_t)cmd_ctx.cb_id << "\n";
+    DPRINT << "tensor -> CB : " << (uint32_t)cmd_ctx.cb_id << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const size_t max_pages_readable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -613,7 +618,7 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
         {
             contig_pages_advanced = std::min<int32_t>(max_pages_readable, contig_pages_);
             contig_pages_advanced = std::min<int32_t>(cmd_ctx.packet_size_in_pages - i, contig_pages_);
-            DPRINT << "\tnoc_async_read( " << (uint64_t)noc_addr << ", " << (uint32_t)l1_write_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
+            DPRINT << "\tnoc_read( " << (uint64_t)noc_addr << ", " << (uint32_t)l1_write_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
 
             noc_async_read(noc_addr, l1_write_addr, cmd_ctx.page_size * contig_pages_advanced);
         }
@@ -719,10 +724,10 @@ FORCE_INLINE void write_and_advance_local_read_address(
             );
         break;
         case ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY: {
-            DPRINT << "Local only write\n";
+            DPRINT << "Local write\n";
             auto const [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
             auto dest_noc_addr = get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr);
-            DPRINT << "\tnoc_async_write( " << (uint64_t)dest_noc_addr << ", " << (uint32_t)l1_read_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
+            DPRINT << "\tnoc_write( " << (uint64_t)dest_noc_addr << ", " << (uint32_t)l1_read_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
             noc_async_write(l1_read_addr, dest_noc_addr, cmd_ctx.page_size * contig_pages_advanced);
             l1_read_addr += cmd_ctx.page_size * contig_pages_advanced;
         } break;
@@ -750,7 +755,7 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
     if (!cb_pages_available_at_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages)) {
         return;
     }
-    DPRINT << "Advance CB -> tensor: " << (uint32_t)cmd_ctx.cb_id << "\n";
+    DPRINT << "CB -> tensor: " << (uint32_t)cmd_ctx.cb_id << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const size_t max_pages_writable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -829,17 +834,18 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
         case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM: // STREAM TENSOR TO CB
         case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
             if (cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx.offset_into_worker_slice >= cmd_ctx.command_tensor.worker_pages_per_slice) {
-                DPRINT << "Completing command\n";
+                // DPRINT << "Completing tensor_stream command\n";
                 cmd_ctx.complete_current_command();
             }
             break;
 
         case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
+                // DPRINT << "Completing atomic_inc command\n";
                 cmd_ctx.complete_current_command();
             break;
         case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
             if (*reinterpret_cast<volatile uint32_t *>(cmd_ctx.src_addr_info.address) == cmd_ctx.cmd_specific_ctx.inline_value_ctx.value) {
-                DPRINT << "Completing command\n";
+                // DPRINT << "Completing waitval command\n";
                 cmd_ctx.complete_current_command();
             }
         break;
@@ -894,10 +900,10 @@ void kernel_main() {
     // DPRINT << "Fabric teardown arg idx: " << (uint32_t)fabric_teardown_arg_idx << "\n";
     //////////////
 
-    #ifdef DEBUG_PRINT_ENABLED
-    DPRINT << "ccl_send_reader operand 0 has " << (uint32_t)num_commands0 << " commands. Arg offset: " << (uint32_t)command0_start_offset << " noc_index: " << (uint32_t)noc_index << "\n";
-    DPRINT << "ccl_send_reader operand 1 has " << (uint32_t)num_commands1 << " commands. Arg offset: " << (uint32_t)command1_start_offset << " noc_index: " << (uint32_t)noc_index << "\n";
-    #endif
+    // #ifdef DEBUG_PRINT_ENABLED
+    // DPRINT << "ccl_send_reader operand 0 has " << (uint32_t)num_commands0 << " commands. Arg offset: " << (uint32_t)command0_start_offset << " noc_index: " << (uint32_t)noc_index << "\n";
+    // DPRINT << "ccl_send_reader operand 1 has " << (uint32_t)num_commands1 << " commands. Arg offset: " << (uint32_t)command1_start_offset << " noc_index: " << (uint32_t)noc_index << "\n";
+    // #endif
 
     auto operand_0_cmd_ctx = command_context_t(
         fabric_connection,

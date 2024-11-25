@@ -65,24 +65,25 @@ enum SRC_DEST_TYPE : uint8_t {
     DEST = 1
 };
 
+// Explicitly assigned integer values for easier debug
 enum class CclCommandArgCode : uint8_t {
     // If operating on a per page granularity
     SET_TENSOR_SHAPE_IN_PAGES = 0,
-    SET_TENSOR_SLICE_SHAPE_IN_PAGES,
-    SET_TENSOR_SLICE_OFFSET_IN_PAGES,
-    SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES,
-    SET_WORKER_PAGES_PER_SLICE,
-    SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES,
+    SET_TENSOR_SLICE_SHAPE_IN_PAGES = 1,
+    SET_TENSOR_SLICE_OFFSET_IN_PAGES = 2,
+    SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES = 3,
+    SET_WORKER_PAGES_PER_SLICE = 4,
+    SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES = 5,
 
     // wait_value, inline read/write
-    SET_TARGET_VALUE,
-    SET_ATOMIC_INC_VALUE,
+    SET_TARGET_VALUE = 6,
+    SET_ATOMIC_INC_VALUE = 7,
 
     // addr type commands
-    SET_ADDRESS_INFO,
+    SET_ADDRESS_INFO = 8,
 
     // core descriptor commands
-    SET_CORE_DESCRIPTOR_INFO
+    SET_CORE_DESCRIPTOR_INFO = 9,
 };
 
 struct CclCommandArgHeader {
@@ -405,10 +406,10 @@ using CclCommandAddrArgs = std::variant<
 enum class CclCommandCoreDescriptorType : uint8_t {
     // Temporary since at the moment, tensor commands have their source/dest type implied
     // by the command stream index - the info is all off the addrgen
-    ADDRGEN,
-    LOCAL,
-    NOC_XY,
-    RECTANGLE
+    ADDRGEN = 0,
+    LOCAL = 1,
+    NOC_XY = 2,
+    RECTANGLE = 3
     // Future types may include: list, rectangle_list, etc.
 };
 struct CclCommandCoreDescriptorTypeAddrgen {
@@ -444,22 +445,22 @@ enum class CclCommandCode : uint8_t {
     STREAM_TENSOR_TO_EDM = 0, // TODO: rename uses of to the below
     STREAM_TENSOR_TO_CB = 0,
     STREAM_CB_TO_TENSOR = 1,
-    STREAM_EDM_TO_TENSOR, // TODO: rename uses of to the above
+    STREAM_EDM_TO_TENSOR = 2, // TODO: rename uses of to the above
 
-    WAIT_VALUE,
+    WAIT_VALUE = 3,
 
     // value, wrap, dest_type, dest_addr_info
-    ATOMIC_INC,
+    ATOMIC_INC = 4,
 
-    RAW_INLINE_READ_BYTES,
-    RAW_INLINE_WRITE_BYTES,
+    RAW_INLINE_READ_BYTES = 5,
+    RAW_INLINE_WRITE_BYTES = 6,
 
     // Behaviour reading/writing to CBs still a little unclear
     // This mode isn't actually supported yet
-    RAW_READ_BYTES,
-    RAW_WRITE_BYTES,
+    RAW_READ_BYTES = 7,
+    RAW_WRITE_BYTES = 8,
 
-    INVALID
+    INVALID = 9
 };
 
 
@@ -507,20 +508,20 @@ struct CclCommandHeader {
     CclCommandHeader(CclCommandCode code, CclCommandDestArgs const &args, uint8_t arg_count) : code(code), arg_count(arg_count) {
         if (std::holds_alternative<UnicastCommandDestArgs>(args)) {
             command_dest_args.unicast = std::get<UnicastCommandDestArgs>(args);
-            dest_type = CclCommandDestType::CHIP_UNICAST;
+            this->dest_type = CclCommandDestType::CHIP_UNICAST;
         } else if (std::holds_alternative<MulticastCommandDestArgs>(args)) {
             command_dest_args.multicast = std::get<MulticastCommandDestArgs>(args);
-            dest_type = CclCommandDestType::CHIP_MULTICAST;
+            this->dest_type = CclCommandDestType::CHIP_MULTICAST;
         } else if (std::holds_alternative<LocalOnlyCommandDestArgs>(args)) {
             command_dest_args.local_only = std::get<LocalOnlyCommandDestArgs>(args);
-            dest_type = CclCommandDestType::CHIP_LOCAL_ONLY;
+            this->dest_type = CclCommandDestType::CHIP_LOCAL_ONLY;
         }
     }
     CclCommandHeader(CclCommandCode code, MulticastCommandDestArgs const &multicast_args, uint8_t arg_count) : code(code), dest_type(CclCommandDestType::CHIP_MULTICAST), arg_count(arg_count) {
-        command_dest_args.multicast = multicast_args;
+        this->command_dest_args.multicast = multicast_args;
     }
     CclCommandHeader(CclCommandCode code, LocalOnlyCommandDestArgs const &local_only_args, uint8_t arg_count) : code(code), dest_type(CclCommandDestType::CHIP_LOCAL_ONLY), arg_count(arg_count) {
-        command_dest_args.local_only = local_only_args;
+        this->command_dest_args.local_only = local_only_args;
     }
 
     static CclCommandHeader from_uint32(uint32_t cmd_header) {

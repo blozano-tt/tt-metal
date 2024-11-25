@@ -114,6 +114,7 @@ void execute_chip_unicast_to_local_chip(volatile tt::fabric::PacketHeader *const
             break;
         }
         case tt::fabric::CommandType::ATOMIC_INC: {
+            DPRINT << "C_AT_INC\n";
             switch (noc_send_type) {
                 case tt::fabric::NocSendType::NOC_UNICAST: {
                     auto const dest_address = get_noc_addr(
@@ -121,6 +122,10 @@ void execute_chip_unicast_to_local_chip(volatile tt::fabric::PacketHeader *const
                         header.command_fields.unicast_seminc.noc_y,
                         header.command_fields.unicast_seminc.address);
                     auto const increment = header.command_fields.unicast_seminc.val;
+                    DPRINT << "\tx=" << (uint32_t)header.command_fields.unicast_seminc.noc_x <<
+                        ", y=" << (uint32_t)header.command_fields.unicast_seminc.noc_y <<
+                        ", addr=" << (uint32_t)header.command_fields.unicast_seminc.address <<
+                        ", inc=" << (uint32_t)increment << "\n";
                     noc_semaphore_inc(dest_address, increment);
 
                 }break;
