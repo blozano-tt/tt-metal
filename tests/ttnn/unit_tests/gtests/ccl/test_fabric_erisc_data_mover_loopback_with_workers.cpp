@@ -707,6 +707,9 @@ bool RunLocalTestWithMultiInputReaders(
     ) {
     const bool fabric_enabled = test_mode != TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK;
     tt_metal::Device* device = devices.at(0);
+    for (size_t i = 0; i < devices.size(); i++) {
+        log_info(tt::LogTest, "Device[{}] ID: {}", i, devices.at(i)->id());
+    }
     auto programs = std::vector<Program>(devices.size()); // test debugger will catch throw
     auto program_ptrs = std::vector<Program*>();
     program_ptrs.reserve(devices.size());
@@ -715,14 +718,18 @@ bool RunLocalTestWithMultiInputReaders(
     std::optional<ttnn::ccl::EdmLineFabricOpInterface> line_fabric;
     size_t output_tensor_dest_device_index = 0;
     if (fabric_enabled) {
-        if (std::is_same<ttnn::ccl::cmd::UnicastCommandDestArgs, decltype(dest_args)>()) {
+        if (std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args)) {
+            log_info(tt::LogTest, "Unicast command dest args. Distance in hops: {}", std::get<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args).distance_in_hops);
             output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args).distance_in_hops;
             TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_UNICAST);
-        } else if (std::is_same<ttnn::ccl::cmd::MulticastCommandDestArgs, decltype(dest_args)>()) {
+        } else if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
+            log_info(tt::LogTest, "Multicast command dest args. Number of targets forward direction: {}", std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction);
             output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction;
             TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_MULTICAST);
         }
         line_fabric = ttnn::ccl::EdmLineFabricOpInterface(devices, program_ptrs, 1);
+    } else {
+        log_info(tt::LogTest, "No fabric enabled");
     }
 
     std::size_t page_plus_header_size = page_size + sizeof(tt::fabric::PacketHeader);
@@ -730,14 +737,15 @@ bool RunLocalTestWithMultiInputReaders(
     auto first_cb_index = tt::CB::c_in0;
     auto second_cb_index = tt::CB::c_in1;
 
+    auto output_tensor_dest_device = devices.at(output_tensor_dest_device_index);
     auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
     auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
-    auto output_tensor0_device = output_tensor0.to(devices.at(output_tensor_dest_device_index), output_tensor0_mem_config);
-    auto output_tensor1_device = output_tensor1.to(devices.at(output_tensor_dest_device_index), output_tensor1_mem_config);
+    auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
+    auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
     log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
     log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());
-    log_info(tt::LogTest, "output_tensor0_device->address(): {}", output_tensor0_device.buffer()->address());
-    log_info(tt::LogTest, "output_tensor1_device->address(): {}", output_tensor1_device.buffer()->address());
+    log_info(tt::LogTest, "output_tensor0_device->address(): {} on device {}", output_tensor0_device.buffer()->address(), output_tensor_dest_device->id());
+    log_info(tt::LogTest, "output_tensor1_device->address(): {} on device {}", output_tensor1_device.buffer()->address(), output_tensor_dest_device->id());
 
     ////////////////////////////////////////////////////////////////////////////
     // Build Workers
@@ -813,15 +821,15 @@ bool RunLocalTestWithMultiInputReaders(
 
         pass &= run_output_check(in0_tensor_data, out0_tensor_data) == Correctness::Correct;
         if (pass) {
-            log_info(tt::LogTest, "Output check passed for input 0");
+            log_info(tt::LogTest, "Output check passed for output 0");
         } else {
-            log_error(tt::LogTest, "Output check failed for input 0");
+            log_error(tt::LogTest, "Output check failed for output 0");
         }
         pass &= run_output_check(in1_tensor_data, out1_tensor_data) == Correctness::Correct;
         if (pass) {
-            log_info(tt::LogTest, "Output check passed for input 1");
+            log_info(tt::LogTest, "Output check passed for output 1");
         } else {
-            log_error(tt::LogTest, "Output check failed for input 1");
+            log_error(tt::LogTest, "Output check failed for output 1");
         }
     }
 
@@ -1104,7 +1112,6 @@ bool TestMultiInputReaderKernel(
     ttnn::ccl::cmd::CclCommandDestArgs const& dest_args
 ) {
     T3000TestDevice test_fixture;
-    const auto& device_0 = test_fixture.devices_.at(0);
 
     std::vector<Device*> devices;
     devices.reserve(fabric_num_devices);
@@ -1302,10 +1309,10 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_SinglePageTile)
     auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
         ttnn::Shape{1, 1, 32, 32},
         Layout::TILE,
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
     );
     ASSERT_TRUE(pass);
 }
@@ -1314,10 +1321,10 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0) {
     auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
         ttnn::Shape{1, 1, 32, 64},
         Layout::TILE,
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
     );
     ASSERT_TRUE(pass);
 }
@@ -1327,7 +1334,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1351,7 +1358,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1375,7 +1382,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
@@ -1401,7 +1408,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     Layout const layout = Layout::TILE;
     auto input_mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1412,7 +1419,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     );
     auto output_mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
@@ -1442,7 +1449,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     size_t out_shard_grid_y = 1;
     auto mem_config0 = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{in_shard_grid_x - 1, in_shard_grid_y - 1}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (in_shard_grid_x * in_shard_grid_y)},
@@ -1453,7 +1460,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     );
     auto mem_config1 = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
+        BufferType::DRAM,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{out_shard_grid_x - 1, out_shard_grid_y - 1}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (out_shard_grid_x * out_shard_grid_y)},
@@ -1507,10 +1514,10 @@ TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SingleP
     constexpr size_t num_devices = 4;
     auto logical_shape = tensor_shape.logical_shape();
     Layout const layout = Layout::TILE;
-    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
 
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
     Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
@@ -1579,10 +1586,10 @@ void RunFabricMcastFullTensorPropagateTest(
 ) {
     auto logical_shape = tensor_shape.logical_shape();
     Layout const layout = Layout::TILE;
-    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
-    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1);
+    MemoryConfig const in0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const in1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const out0_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+    MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
 
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
     Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
