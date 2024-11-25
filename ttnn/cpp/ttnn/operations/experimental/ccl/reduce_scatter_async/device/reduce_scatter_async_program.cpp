@@ -419,6 +419,18 @@ size_t get_page_size(const Tensor& tensor) {
     }
 }
 
+void generate_reader_kernel_ccl_commands(
+    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor0_command_sequence,
+
+    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor1_command_sequence,
+
+    const size_t page_size,
+    const size_t fabric_buffer_size_pages,
+    const CoreRangeSet &worker_core_range)
+{
+
+)
+
 operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric (
     Program &program,
     ttnn::ccl::EdmLineFabricOpInterface &fabric,
@@ -496,6 +508,7 @@ operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric 
         auto const& local_input_reader_backward_commands_slices = input_tensor_backward_direction_command_slices_per_worker.at(i);
         auto const& from_remote_input_reader_forward_commands_slices = from_remote_input_tensor_forward_direction_command_slices_per_worker.at(i);
         auto const& from_remote_input_reader_backward_commands_slices = from_remote_input_tensor_backward_direction_command_slices_per_worker.at(i);
+
         // forward direction (reader)
         generate_multi_command_stream_kernel_rt_args(
             program,
