@@ -35,6 +35,7 @@ struct CclHostLowLevelWorkerCommand {
 
 namespace uops {
 
+[[nodiscard]] CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb_for_eventual_fabric_write(ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id);
 [[nodiscard]] CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb(ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id);
 [[nodiscard]] CclHostLowLevelWorkerCommand build_local_write_cb_to_tensor_slice(
     ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id);

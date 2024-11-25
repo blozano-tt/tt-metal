@@ -14,6 +14,26 @@ namespace ttnn::ccl::cmd {
 
 namespace uops {
 
+CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb_for_eventual_fabric_write(
+    ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id) {
+    return CclHostLowLevelWorkerCommand{
+        CclCommandCode::STREAM_TENSOR_TO_CB,
+        slice,
+        // At the moment, we don't support switching tensors from within a command stream
+        // so we set none because we assume the command stream is fixed/assigned to a given tensor
+        // based on order:
+        // - Command stream 0: tensor 0
+        // - Command stream 1: tensor 1
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID,
+        ttnn::ccl::cmd::CclCommandAddrCircularBufferId{cb_id},
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen(),
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST,
+        // Hack to add packet header padding when doing reads
+        ttnn::ccl::cmd::UnicastCommandDestArgs(0, true)};
+};
 CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb(
     ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id) {
     return CclHostLowLevelWorkerCommand{

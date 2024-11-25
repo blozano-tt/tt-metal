@@ -536,7 +536,7 @@ FORCE_INLINE void try_advance_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
                 pkt_hdr.to_chip_unicast(tt::fabric::UnicastRoutingCommandHeader{cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops});
 
                 auto& fabric_connection = cmd_ctx.current_cmd_header.get_unicast_dest_args().is_forward_direction ? cmd_ctx.fabric_connection.get_forward_connection() : cmd_ctx.fabric_connection.get_backward_connection();
-                DPRINT << "fbrc sminc to x,y,addr,hops: " << (uint32_t)dest_noc0_x << ", " << (uint32_t)dest_noc0_y << ", " << (uint32_t)dest_bank_addr << ", " << (uint32_t)cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops << "\n";
+                // DPRINT << "fbrc sminc to x,y,addr,hops: " << (uint32_t)dest_noc0_x << ", " << (uint32_t)dest_noc0_y << ", " << (uint32_t)dest_bank_addr << ", " << (uint32_t)cmd_ctx.current_cmd_header.get_unicast_dest_args().distance_in_hops << "\n";
                 fabric_connection.send_payload_flush_blocking_from_address(cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
             } break;
             case ttnn::ccl::cmd::CclCommandDestType::CHIP_MULTICAST: {
@@ -593,9 +593,11 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
         return;
     }
     // Hack for now - we will eventually move to
-    size_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::UnicastRoutingCommandHeader) : 0; // Fabric doesn't support reads, nor do current use cases expect/require this behaviour
+    size_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::PacketHeader) : 0; // Fabric doesn't support reads, nor do current use cases expect/require this behaviour
+    // size_t header_padding = sizeof(tt::fabric::PacketHeader);
 
     DPRINT << "tensor -> CB : " << (uint32_t)cmd_ctx.cb_id << "\n";
+    DPRINT << "padding: " << (uint32_t)header_padding << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const size_t max_pages_readable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -706,6 +708,7 @@ FORCE_INLINE void write_and_advance_local_read_address(
     command_context_t<Addrgen> &cmd_ctx,
     wrapped_worker_slice_read_context &cmd_specific_ctx,
     size_t &l1_read_addr,
+    size_t header_padding,
     size_t contig_pages_advanced
 ) {
     static_assert(
@@ -728,7 +731,7 @@ FORCE_INLINE void write_and_advance_local_read_address(
             auto const [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
             auto dest_noc_addr = get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr);
             DPRINT << "\tnoc_write( " << (uint64_t)dest_noc_addr << ", " << (uint32_t)l1_read_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
-            noc_async_write(l1_read_addr, dest_noc_addr, cmd_ctx.page_size * contig_pages_advanced);
+            noc_async_write(l1_read_addr + header_padding, dest_noc_addr, cmd_ctx.page_size * contig_pages_advanced);
             l1_read_addr += cmd_ctx.page_size * contig_pages_advanced;
         } break;
     }
@@ -756,6 +759,7 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
         return;
     }
     DPRINT << "CB -> tensor: " << (uint32_t)cmd_ctx.cb_id << "\n";
+    size_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::PacketHeader) : 0;
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const size_t max_pages_writable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -763,6 +767,9 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
 
     cb_wait_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
     size_t l1_read_addr = get_read_ptr(cmd_ctx.cb_id);
+    // l1_read_addr += header_padding;
+    // DPRINT << "\tread_ptr=" << (uint32_t)l1_read_addr << "\n";
+    DPRINT << "padding: " << (uint32_t)header_padding << "\n";
 
     size_t contig_pages_advanced = 1;
     for (size_t i = 0; i < max_pages_writable; i += contig_pages_advanced) {
@@ -780,6 +787,8 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             cmd_ctx.tensor_addrgen,
             cmd_ctx.command_tensor.tensor_slice_shape);
 
+        DPRINT << "\tdest_noc_addr=" << (uint64_t)noc0_dest_noc_addr << "\n";
+
         contig_pages_advanced = std::min<size_t>(contig_pages_, max_pages_writable);
         contig_pages_advanced = std::min<int32_t>(cmd_ctx.packet_size_in_pages - i, contig_pages_);
 
@@ -788,6 +797,7 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             cmd_ctx,
             cmd_specific_ctx,
             l1_read_addr,
+            header_padding,
             contig_pages_advanced
         );
 

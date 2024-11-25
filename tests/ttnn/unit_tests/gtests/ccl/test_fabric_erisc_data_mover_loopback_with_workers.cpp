@@ -512,8 +512,10 @@ void generate_multi_input_test_worker_reader_kernel(
     // Add the main tensor slice commands
     if (command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB) {
         log_trace(tt::LogTest, "Adding local noc read");
-        ccl_command_stream0.push_back(build_read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0)));
-        ccl_command_stream1.push_back(build_read_tensor_slice_to_cb(in1_command_tensor_slice, cb_indices.at(1)));
+        ccl_command_stream0.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in0_command_tensor_slice, cb_indices.at(0)));
+        ccl_command_stream1.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in1_command_tensor_slice, cb_indices.at(1)));
+        // ccl_command_stream0.push_back(build_read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0)));
+        // ccl_command_stream1.push_back(build_read_tensor_slice_to_cb(in1_command_tensor_slice, cb_indices.at(1)));
     } else {
         if (std::holds_alternative<ttnn::ccl::cmd::LocalOnlyCommandDestArgs>(dest_args)) {
             log_trace(tt::LogTest, "Adding local noc write");

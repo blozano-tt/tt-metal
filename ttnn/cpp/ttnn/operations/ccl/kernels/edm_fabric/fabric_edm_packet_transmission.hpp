@@ -177,6 +177,7 @@ tt::fabric::SendStatus forward_payload_to_downstream_edm(
     volatile tt::fabric::PacketHeader *packet_header,
     tt::fabric::WorkerToFabricEdmSender &downstream_edm_interface
     ) {
+    DPRINT << "Fwding pkt to downstream\n";
     // SHOULD BE ABLE TO ASSERT ON THIS SINCE WE CHECK FOR THIS IN THE CALLER
     // TODO: PERF
     bool safe_to_send = downstream_edm_interface.consumer_has_space();
