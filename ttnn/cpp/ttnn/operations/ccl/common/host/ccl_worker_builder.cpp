@@ -686,11 +686,27 @@ KernelHandle generate_multi_command_stream_kernel_ct_args(
         datamovement_kernel_config.defines["SINGLE_INPUT_MODE"] = "1";
     }
 
+    for (auto i : cb_indices) {
+        TT_FATAL(i != tt::CB::c_in7 && i != tt::CB::c_in6, "Command processor kernel reserves cb in7 for use but user specified CBs included it. Please choose another CBv besides c_in6 and c_in7.");
+    }
+
+    // Set aside a buffer we can use for storing packet headers in (particularly for atomic incs)
+    const auto reserved_packet_header_CB_index = datamovement_kernel_config.processor == DataMovementProcessor::RISCV_0 ? tt::CB::c_in6 : tt::CB::c_in7;
+    static constexpr auto num_packet_headers_storable = 8;
+    static constexpr auto packet_header_size_bytes = sizeof(tt::fabric::PacketHeader);
+    tt::tt_metal::CircularBufferConfig cb_config =
+        tt::tt_metal::CircularBufferConfig(num_packet_headers_storable * packet_header_size_bytes, {{reserved_packet_header_CB_index, tt::DataFormat::RawUInt32}})
+            .set_page_size(reserved_packet_header_CB_index, packet_header_size_bytes);
+    log_info(tt::LogOp, "Setting up reserved packet header CB for {} processor at CB index {} of size {} and page size {}", datamovement_kernel_config.processor, reserved_packet_header_CB_index, num_packet_headers_storable * packet_header_size_bytes, packet_header_size_bytes);
+    auto reserved_packet_header_CB_handle = CreateCircularBuffer(program, worker_core_range, cb_config);
+
     { // CT ARGS
         std::vector<uint32_t> ct_args;
+        ct_args.push_back(reserved_packet_header_CB_index);
         for (size_t i = 0; i < tensors.size(); i++) {
             std::ranges::copy(
-                std::array<uint32_t, 4>{static_cast<uint32_t>(
+                std::array<uint32_t, 4>{
+                    static_cast<uint32_t>(
                      tensors[i]->buffer()->buffer_layout()),  // TODO: refactor out to generate_tensor_ct_args
                  static_cast<uint32_t>(tensors[i]->buffer()->buffer_type()),
                  static_cast<uint32_t>(tensors[i]->layout()),

@@ -1622,7 +1622,7 @@ void RunFabricMcastFullTensorPropagateTest(
     auto const out1_tensor_slice = tensor_slice;
 
     ttnn::ccl::cmd::CclCommandDestArgs dest_args =
-        ttnn::ccl::cmd::MulticastCommandDestArgs{distance_dest_device, 1};
+        ttnn::ccl::cmd::MulticastCommandDestArgs{distance_dest_device, 0};
     auto pass = TestMultiInputReaderKernel(
         num_devices,
         input_tensor0,
