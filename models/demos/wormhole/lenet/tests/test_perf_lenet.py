@@ -52,7 +52,7 @@ def test_perf_lenet(mesh_device, batch_size, tt_lenet, model_location_generator,
     model = torch_LeNet.eval()
     torch_output = model(test_input)
     mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
-    batch_size = batch_size if mesh_device_flag else batch_size / 2
+    batch_size = batch_size if mesh_device_flag else batch_size // 2
     inputs_mesh_mapper = None
     weights_mesh_mapper = None
     output_mesh_composer = None
@@ -127,7 +127,7 @@ def test_perf_device_bare_metal(batch_size, reset_seeds):
     margin = 0.03
 
     if is_wormhole_b0():
-        expected_perf = 235836.45
+        expected_perf = 35633.6724
 
     command = f"pytest tests/ttnn/integration_tests/lenet/test_lenet_wh.py"
     cols = ["DEVICE FW", "DEVICE KERNEL", "DEVICE BRISC KERNEL"]
@@ -136,7 +136,7 @@ def test_perf_device_bare_metal(batch_size, reset_seeds):
     expected_perf_cols = {inference_time_key: expected_perf}
 
     post_processed_results = run_device_perf(command, subdir, num_iterations, cols, batch_size)
-    expected_results = check_device_perf(post_processed_results, margin, expected_perf_cols)
+    expected_results = check_device_perf(post_processed_results, margin, expected_perf_cols, assert_on_fail=True)
     prep_device_perf_report(
         model_name=f"tt_lenet{batch_size}",
         batch_size=batch_size,

@@ -30,7 +30,7 @@ def test_lenet_inference(mesh_device, batch_size, model_location_generator, rese
     torch_output = model(test_input)
 
     mesh_device_flag = is_wormhole_b0() and ttnn.GetNumAvailableDevices() == 2
-    batch_size = batch_size if mesh_device_flag else batch_size / 2
+    batch_size = batch_size if mesh_device_flag else batch_size // 2
     inputs_mesh_mapper = ttnn.ShardTensorToMesh(mesh_device, dim=0)
     weights_mesh_mapper = ttnn.ReplicateTensorToMesh(mesh_device)
     output_mesh_composer = ttnn.ConcatMeshToTensor(mesh_device, dim=0)
