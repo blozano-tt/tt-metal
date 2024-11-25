@@ -489,6 +489,12 @@ void generate_multi_input_test_worker_reader_kernel(
     ttnn::ccl::cmd::CclCommandDestArgs const& dest_args
     ) {
 
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd;
+    tt::log_trace(tt::LogTest, "Generating multi input test worker reader kernel for command type: {}", static_cast<uint32_t>(command_type));
+
+    TT_FATAL(command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB || command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR, "Unsupported tensor IO command type");
+
     TT_ASSERT(tensors.size() > 0 && tensors.size() <= 2);
     TT_ASSERT(cb_indices.size() == tensors.size());
 
@@ -500,23 +506,102 @@ void generate_multi_input_test_worker_reader_kernel(
         datamovement_kernel_config
     );
 
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> ccl_command_stream0;
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> ccl_command_stream1;
 
-    ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_rt_args(
+    // Add the main tensor slice commands
+    if (command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB) {
+        log_trace(tt::LogTest, "Adding local noc read");
+        ccl_command_stream0.push_back(build_read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0)));
+        ccl_command_stream1.push_back(build_read_tensor_slice_to_cb(in1_command_tensor_slice, cb_indices.at(1)));
+    } else {
+        if (std::holds_alternative<ttnn::ccl::cmd::LocalOnlyCommandDestArgs>(dest_args)) {
+            log_trace(tt::LogTest, "Adding local noc write");
+            ccl_command_stream0.push_back(build_local_write_cb_to_tensor_slice(in0_command_tensor_slice, cb_indices.at(0)));
+            ccl_command_stream1.push_back(build_local_write_cb_to_tensor_slice(in1_command_tensor_slice, cb_indices.at(1)));
+        } else {
+            if (std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args)) {
+                log_trace(tt::LogTest, "Adding fabric unicast write command. Distance: {}. Forward: {}", std::get<UnicastCommandDestArgs>(dest_args).distance_in_hops, std::get<UnicastCommandDestArgs>(dest_args).is_forward_direction);
+                ccl_command_stream0.push_back(build_fabric_write_cb_to_tensor_slice(
+                    in0_command_tensor_slice, cb_indices.at(0), UnicastCommandDestArgs{std::get<UnicastCommandDestArgs>(dest_args)}));
+                ccl_command_stream1.push_back(build_fabric_write_cb_to_tensor_slice(
+                    in1_command_tensor_slice, cb_indices.at(1), UnicastCommandDestArgs{std::get<UnicastCommandDestArgs>(dest_args)}));
+            } else if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
+                log_trace(tt::LogTest, "Adding fabric multicast write command. Forward: {}. Backward: {}", std::get<MulticastCommandDestArgs>(dest_args).num_targets_forward_direction, std::get<MulticastCommandDestArgs>(dest_args).num_targets_backward_direction);
+                ccl_command_stream0.push_back(build_fabric_write_cb_to_tensor_slice(
+                    in0_command_tensor_slice, cb_indices.at(0), MulticastCommandDestArgs{std::get<MulticastCommandDestArgs>(dest_args)}));
+                ccl_command_stream1.push_back(build_fabric_write_cb_to_tensor_slice(
+                    in1_command_tensor_slice, cb_indices.at(1), MulticastCommandDestArgs{std::get<MulticastCommandDestArgs>(dest_args)}));
+            } else {
+                log_trace(tt::LogTest, "WTF? Should have been caught earlier");
+                TT_FATAL(true, "Unsupported dest args type");
+            }
+        }
+    }
+
+    // Now, because we are bringing up/tearing down the fabric per op with this program, we need to queue up the
+    // commands to teardown the fabric
+    // We need to make sure only one of the command streams is sending out the termination signals, and we
+    // need to make sure it only does that after the other command stream is done - so what we do is
+    // make the termination command stream wait for a semaphore value (locally) that the other command stream
+    // will set after it has finished.
+    if (edm_termination_infos.has_value()) {
+        auto& fabric_teardown_command_stream = ccl_command_stream0;
+        auto second_command_stream_done_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        ccl_command_stream1.push_back(build_local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1));
+        fabric_teardown_command_stream.push_back(build_local_semaphore_wait(second_command_stream_done_semaphore_id, 1));
+
+        for (auto const& edm_termination_info : edm_termination_infos.value()) {
+            if (edm_termination_info.distance != 0) {
+                log_trace(tt::LogTest, "Adding fabric unicast command for edm_termination_info. Distance: {}", edm_termination_info.distance);
+                fabric_teardown_command_stream.push_back(build_fabric_unicast_absolute_address_semaphore_inc(
+                    CclCommandAddrAbsoluteAddress{edm_termination_info.termination_addr},
+                    CclCommandAtomicInc{1},
+                    edm_termination_info.edm_noc_x,
+                    edm_termination_info.edm_noc_y,
+                    UnicastCommandDestArgs{edm_termination_info.distance, true}));
+            } else {
+                log_trace(tt::LogTest, "Adding local noc unicast command for edm_termination_info");
+                fabric_teardown_command_stream.push_back(build_local_chip_noc_absolute_address_semaphore_inc(
+                    edm_termination_info.edm_noc_x,
+                    edm_termination_info.edm_noc_y,
+                    edm_termination_info.termination_addr,
+                    1));
+            }
+        }
+    }
+
+    ttnn::ccl::worker_detail::generate_multi_input_command_stream_kernel_rt_args(
         program,
         sender_worker_reader_kernel,
-        cb_indices,
         tensors,
+        {page_size, page_size},
         device,
-        page_size,
+        num_pages_per_edm_buffer, // TODO: get from fabric
         worker_core_range,
-        num_pages_per_edm_buffer,
-        {{in0_command_tensor_slice}, {in1_command_tensor_slice}},
-        command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
+        ccl_command_stream0,
+        ccl_command_stream1,
         chip0_worker_forward_fabric_connection,
-        chip0_worker_backward_fabric_connection,
-        edm_termination_infos,
-        {dest_args, dest_args}
+        chip0_worker_backward_fabric_connection
     );
+
+
+    // ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_rt_args(
+    //     program,
+    //     sender_worker_reader_kernel,
+    //     cb_indices,
+    //     tensors,
+    //     device,
+    //     page_size,
+    //     worker_core_range,
+    //     num_pages_per_edm_buffer,
+    //     {{in0_command_tensor_slice}, {in1_command_tensor_slice}},
+    //     command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
+    //     chip0_worker_forward_fabric_connection,
+    //     chip0_worker_backward_fabric_connection,
+    //     edm_termination_infos,
+    //     {dest_args, dest_args}
+    // );
 
 }
 
@@ -1451,7 +1536,7 @@ TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SingleP
     auto const out0_tensor_slice = tensor_slice;
     auto const out1_tensor_slice = tensor_slice;
 
-    ttnn::ccl::cmd::CclCommandDestArgs dest_args = ttnn::ccl::cmd::UnicastCommandDestArgs{distance_dest_device};
+    ttnn::ccl::cmd::CclCommandDestArgs dest_args = ttnn::ccl::cmd::UnicastCommandDestArgs{distance_dest_device, true};
     auto pass = TestMultiInputReaderKernel(
         num_devices,
         input_tensor0,

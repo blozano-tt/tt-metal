@@ -7,6 +7,7 @@
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/uops/ccl_command.hpp"
+#include "ttnn/operations/ccl/common/uops/ccl_host_commands.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -42,8 +43,22 @@ void generate_ccl_slice_sequence_commands(std::vector<v2::TensorSlice> const& sl
 void emit_ccl_send_slice_sequence_commands(std::vector<v1::TensorSlice> const& slices, std::vector<uint32_t>& args_out);
 void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
 void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args);
+void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream, std::vector<uint32_t>& args_out);
 
-
+// TODO: eventually take a fabric handle
+void generate_multi_input_command_stream_kernel_rt_args(
+    Program& program,
+    KernelHandle kernel_id,
+    std::vector<const Tensor*> const& tensors,
+    std::vector<size_t> const& page_sizes,
+    Device* device,
+    uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
+    CoreRangeSet const& worker_core_range,
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream0,
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream1,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections
+);
 // Helper functions for building command processing datamovement kernels
 // TODO: Bundle into command bundle per command stream to cut down
 //       on args and improve usability

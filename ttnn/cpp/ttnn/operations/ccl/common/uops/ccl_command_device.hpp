@@ -56,7 +56,9 @@ CclCommandHeader update_command_tensor(std::size_t &arg_idx, CclCommandTensor &c
         // of additional commands from some backing memory (e.g. dram or L1), potentially by another core, without
         // having to track down this code and add volatile casts later (which would be a potentially tricky bug to
         // root cause).
-        switch (static_cast<CclCommandArgCode>(get_arg_val<uint32_t>(arg_idx++))) {
+        const CclCommandArgHeader command_arg_header = CclCommandArgHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
+        const CclCommandArgCode command_arg_code = command_arg_header.code;
+        switch (command_arg_code) {
             case CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES:
                 CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.tensor_shape);
                 #ifdef DEBUG_PRINT_ENABLED
@@ -107,6 +109,9 @@ CclCommandHeader update_command_tensor(std::size_t &arg_idx, CclCommandTensor &c
 
     return cmd;
 }
+
+
+
 
 } // namespace cmd
 

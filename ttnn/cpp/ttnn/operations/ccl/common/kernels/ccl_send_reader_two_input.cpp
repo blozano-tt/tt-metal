@@ -186,17 +186,11 @@ struct wrapped_worker_slice_read_context {
     size_t semaphore_id = 0;
 };
 // using cmd_specific_context = std::variant<wrapped_worker_slice_read_context>;
-struct local_sem_change_context {
-    uint32_t address = 0;
+struct inline_value_context {
     uint32_t value = 0;
 };
-using local_sem_wait_context = local_sem_change_context;
-using local_atomic_inc_context = local_sem_change_context;
 struct remote_sem_change_context {
-    uint32_t noc_addr = 0;
     uint32_t value = 0;
-    uint16_t dest_noc0_x = 0;
-    uint16_t dest_noc0_y = 0;
 };
 using remote_sem_wait_context = remote_sem_change_context;
 using remote_atomic_inc_context = remote_sem_change_context;
@@ -205,8 +199,7 @@ union cmd_specific_context {
     wrapped_worker_slice_read_context wrapped_worker_slice_read_ctx;
 
     // sem wait and atomic inc
-    local_sem_change_context local_sem_ctx;
-    remote_sem_change_context remote_sem_ctx;
+    inline_value_context inline_value_ctx;
     cmd_specific_context() {}
 };
 
@@ -264,6 +257,27 @@ class FabricConnectionManager final {
     bool has_backward_fabric_connection;
 };
 
+struct address_info_t {
+    ttnn::ccl::cmd::CclCommandAddrType addr_type = ttnn::ccl::cmd::CclCommandAddrType::NONE;
+    size_t address = 0;
+};
+
+struct core_descriptor_info_t {
+    ttnn::ccl::cmd::CclCommandCoreDescriptorType core_desc_type = ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN;
+    union {
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY noc_unicast;
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle noc_multicast;
+    } core_desc_args;
+};
+template <typename Addrgen>
+struct command_context_t;
+
+template <typename Addrgen>
+void update_ccl_command(
+    std::size_t &arg_idx,
+    command_context_t<Addrgen> &cmd_ctx,
+    ttnn::ccl::cmd::CclCommandHeader const& cmd_header);
+
 template <typename Addrgen>
 struct command_context_t final {
     FORCE_INLINE command_context_t(
@@ -286,6 +300,12 @@ struct command_context_t final {
     FabricConnectionManager &fabric_connection;
     ttnn::ccl::cmd::CclCommandTensor command_tensor;
     ttnn::ccl::cmd::CclCommandHeader current_cmd_header;
+    // Not efficient packing - TODO: optimize later
+    address_info_t src_addr_info;
+    // Not efficient packing - TODO: optimize later
+    address_info_t dest_addr_info;
+    // Not efficient packing - TODO: optimize later
+    core_descriptor_info_t core_desc_info;
     Addrgen &tensor_addrgen;
     size_t packet_header_buffer_addr = 0;
     size_t command_idx = 0;
@@ -309,6 +329,7 @@ struct command_context_t final {
 
     FORCE_INLINE void complete_current_command() {
         command_idx++;
+        populated = false;
     }
 
     FORCE_INLINE bool current_command_active() const {
@@ -317,8 +338,17 @@ struct command_context_t final {
 
     FORCE_INLINE void fetch_next_command() {
         populated = true;
-        current_cmd_header = ttnn::ccl::cmd::update_command_tensor(arg_idx, command_tensor);
+
+        DPRINT << "Update header from idx: " << (uint32_t)arg_idx << "\n";
+        this->current_cmd_header = ttnn::ccl::cmd::CclCommandHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
         // TODO: based on command category/class, some of this setup could be shared
+        #ifdef DEBUG_PRINT_ENABLED
+        DPRINT << "CMD (code=" << (uint32_t)current_cmd_header.code << ", dst_t=" << (uint32_t)current_cmd_header.dest_type << ", arg_count=" << (uint32_t)current_cmd_header.arg_count << ")\n";
+        #endif
+        update_ccl_command(
+            arg_idx,
+            *this,
+            current_cmd_header);
         switch (current_cmd_header.code) {
             case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
             case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM: {
@@ -335,27 +365,12 @@ struct command_context_t final {
                     global_offset,
                     curr_tile_id
                 };
+                // DPRINT << "WWS: " <<
+                //     cmd_specific_ctx.wrapped_worker_slice_read_ctx.valid_worker_slice_shape << " " <<
+                //     cmd_specific_ctx.wrapped_worker_slice_read_ctx.worker_start_offset_global << " " << cmd_specific_ctx.wrapped_worker_slice_read_ctx.global_offset << " " << cmd_specific_ctx.wrapped_worker_slice_read_ctx.curr_tile_id << "\n";
+
             } break;
             case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
-                if (current_cmd_header.dest_type != ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY) {
-                    // TODO
-                    auto addr = get_arg_val<uint32_t>(arg_idx++);
-                    auto value = get_arg_val<uint32_t>(arg_idx++);
-                    auto dest_noc_xy = WorkerXY::from_uint32(get_arg_val<uint32_t>(arg_idx++));
-                    cmd_specific_ctx.remote_sem_ctx = remote_atomic_inc_context{
-                        addr,
-                        value,
-                        dest_noc_xy.x,
-                        dest_noc_xy.y
-                    };
-                } else {
-                    // TODO
-                    cmd_specific_ctx.local_sem_ctx = local_sem_change_context{
-                        get_arg_val<uint32_t>(arg_idx++), //address,
-                        get_arg_val<uint32_t>(arg_idx++) //value
-                    };
-                }
-                break;
             case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
                 break;
             default:
@@ -366,9 +381,132 @@ struct command_context_t final {
 };
 
 template <typename Addrgen>
-FORCE_INLINE void try_advance_local_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
-    auto const& context = cmd_ctx.cmd_specific_ctx.remote_sem_ctx;
+void update_ccl_command(
+    std::size_t &arg_idx,
+    command_context_t<Addrgen> &cmd_ctx,
+    ttnn::ccl::cmd::CclCommandHeader const& cmd_header) {
+
+    using namespace ttnn::ccl::cmd;
+
+    // // auto cmd = ttnn::ccl::cmd::CclCommandHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
+    // #ifdef DEBUG_PRINT_ENABLED
+    // DPRINT << "CMD (code=" << (uint32_t)cmd.code << ", dst_t=" << (uint32_t)cmd.dest_type << ", arg_count=" << (uint32_t)cmd.arg_count << ")\n";
+    // #endif
+
+    for (size_t i = 0; i < cmd_header.arg_count; i++) {
+
+        // Note that we choose to reinterpret our pointers as volatile so that in the future we can add streaming
+        // of additional commands from some backing memory (e.g. dram or L1), potentially by another core, without
+        // having to track down this code and add volatile casts later (which would be a potentially tricky bug to
+        // root cause).
+        const CclCommandArgHeader command_arg_header = CclCommandArgHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
+        const CclCommandArgCode command_arg_code = command_arg_header.code;
+        auto &cmd_tensor = cmd_ctx.command_tensor;
+        switch (command_arg_code) {
+            case CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES:
+                CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.tensor_shape);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating tensor shape: (w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << ")\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>::size_in_words();
+                break;
+            case CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES:
+                CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.tensor_slice_shape);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating tensor slice shape: (w=" << (uint32_t)cmd_tensor.tensor_slice_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_slice_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_slice_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_slice_shape.x << ")\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES>::size_in_words();
+                break;
+            case CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES:
+                CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES>::unpack(
+                    reinterpret_cast<volatile uint32_t *>(get_arg_addr(arg_idx)), cmd_tensor.tensor_slice_offset);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating tensor slice offset: (w=" << (uint32_t)cmd_tensor.tensor_slice_offset.w << ", z=" << (uint32_t)cmd_tensor.tensor_slice_offset.z << ", y=" << (uint32_t)cmd_tensor.tensor_slice_offset.y << ", x=" << (uint32_t)cmd_tensor.tensor_slice_offset.x << ")\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES>::size_in_words();
+                break;
+            case CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES:
+                CclCommandArg<CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.worker_start_offset_in_slice);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating worker start offset in slice: (w=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.w << ", z=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.z << ", y=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.y << ", x=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.x << ")\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>::size_in_words();
+                break;
+            case CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE:
+                CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.worker_pages_per_slice);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating worker pages per slice: " << (uint32_t)cmd_tensor.worker_pages_per_slice << "\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::size_in_words();
+                break;
+            case CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES:
+                CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor);
+                #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "Updating full tensor slice spec: (tensor_shape: w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << ")\n";
+                #endif
+                arg_idx += CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::size_in_words();
+                break;
+
+            case CclCommandArgCode::SET_TARGET_VALUE:
+            case CclCommandArgCode::SET_ATOMIC_INC_VALUE: {
+                bool val_inline = command_arg_header.inline_value0 & 0x1;
+                ASSERT(val_inline);
+                cmd_ctx.cmd_specific_ctx.inline_value_ctx = inline_value_context{};
+                cmd_ctx.cmd_specific_ctx.inline_value_ctx.value = command_arg_header.inline_value1;
+            } break;
+
+            case CclCommandArgCode::SET_ADDRESS_INFO: {
+                auto src_dest_type = static_cast<SRC_DEST_TYPE>(command_arg_header.inline_value0);
+                auto addr_type = static_cast<ttnn::ccl::cmd::CclCommandAddrType>(command_arg_header.inline_value1);
+                auto& addr_info = src_dest_type == SRC_DEST_TYPE::SRC ? cmd_ctx.src_addr_info : cmd_ctx.dest_addr_info;
+                addr_info.addr_type = addr_type;
+                switch (addr_type) {
+                    case ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID:
+                        cmd_ctx.cb_id = command_arg_header.inline_value2;
+                        break;
+                    case ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID:
+                        addr_info.address = get_semaphore(command_arg_header.inline_value2);
+                        break;
+                    default:
+                        addr_info.address = get_arg_val<uint32_t>(arg_idx++);
+                        break;
+                };
+            } break;
+
+            case CclCommandArgCode::SET_CORE_DESCRIPTOR_INFO: {
+                cmd_ctx.core_desc_info.core_desc_type = static_cast<ttnn::ccl::cmd::CclCommandCoreDescriptorType>(command_arg_header.inline_value0);
+                switch (cmd_ctx.core_desc_info.core_desc_type) {
+                    case ttnn::ccl::cmd::CclCommandCoreDescriptorType::NOC_XY:
+                        cmd_ctx.core_desc_info.core_desc_args.noc_unicast = ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY{
+                            command_arg_header.inline_value1,
+                            command_arg_header.inline_value2
+                        };
+                        break;
+                    default:
+                        ASSERT(false);
+                };
+
+            } break;
+
+
+
+            default:
+                ASSERT(false);
+        };
+    }
+
+}
+
+template <typename Addrgen>
+FORCE_INLINE void try_advance_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
+    const size_t increment_value = cmd_ctx.cmd_specific_ctx.inline_value_ctx.value;
+    const size_t dest_bank_addr = cmd_ctx.dest_addr_info.address;
     bool is_remote_atomic_inc_over_fabric = cmd_ctx.command_requires_fabric();
+
+    // MCAST not supported yet
+    ASSERT(cmd_ctx.core_desc_info.core_desc_type == ttnn::ccl::cmd::CclCommandCoreDescriptorType::NOC_XY);
+    const uint8_t dest_noc0_x = cmd_ctx.core_desc_info.core_desc_type == ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL ? my_x[0] : cmd_ctx.core_desc_info.core_desc_args.noc_unicast.x;
+    const uint8_t dest_noc0_y = cmd_ctx.core_desc_info.core_desc_type == ttnn::ccl::cmd::CclCommandCoreDescriptorType::LOCAL ? my_y[0] : cmd_ctx.core_desc_info.core_desc_args.noc_unicast.y;
 
     // PROBLEM: this is local atomic increment but we are implementing the fabric
     // atomic increment too. Should it be here - or should it be separate
@@ -384,7 +522,7 @@ FORCE_INLINE void try_advance_local_atomic_inc(command_context_t<Addrgen> &cmd_c
         auto &pkt_hdr = *reinterpret_cast<tt::fabric::PacketHeader*>(cmd_ctx.packet_header_buffer_addr);
         pkt_hdr.to_atomic_inc().
             to_noc_unicast(tt::fabric::NocUnicastCommandHeader{
-                    context.noc_addr, sizeof(uint32_t), static_cast<uint8_t>(context.dest_noc0_x), static_cast<uint8_t>(context.dest_noc0_y)
+                    dest_bank_addr, sizeof(uint32_t), static_cast<uint8_t>(dest_noc0_x), static_cast<uint8_t>(dest_noc0_y)
                 });
 
         switch (cmd_ctx.current_cmd_header.dest_type) {
@@ -412,8 +550,8 @@ FORCE_INLINE void try_advance_local_atomic_inc(command_context_t<Addrgen> &cmd_c
                     cmd_ctx.fabric_connection.get_backward_connection().send_payload_non_blocking_from_address(cmd_ctx.packet_header_buffer_addr, sizeof(tt::fabric::PacketHeader));
                 }
 
-                uint64_t dest_noc_addr = get_noc_addr(context.dest_noc0_x, context.dest_noc0_y, context.noc_addr);
-                noc_semaphore_inc(dest_noc_addr, context.value);
+                uint64_t dest_noc_addr = get_noc_addr(dest_noc0_x, dest_noc0_y, dest_bank_addr);
+                noc_semaphore_inc(dest_noc_addr, increment_value);
 
             } break;
 
@@ -424,8 +562,8 @@ FORCE_INLINE void try_advance_local_atomic_inc(command_context_t<Addrgen> &cmd_c
 
     } else {
         // TODO: implement local atomic inc
-        uint64_t dest_noc_addr = get_noc_addr(context.dest_noc0_x, context.dest_noc0_y, context.noc_addr);
-        noc_semaphore_inc(dest_noc_addr, context.value);
+        const uint64_t dest_noc_addr = get_noc_addr(dest_noc0_x, dest_noc0_y, dest_bank_addr);
+        noc_semaphore_inc(dest_noc_addr, increment_value);
     }
 }
 
@@ -674,7 +812,7 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
             break;
 
         case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
-            try_advance_local_atomic_inc(cmd_ctx);
+            try_advance_atomic_inc(cmd_ctx);
             break;
         case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
             // Nothing to actively do to advance - just needs to wait for completion
@@ -698,11 +836,11 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
                 cmd_ctx.complete_current_command();
             break;
         case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
-            if (*reinterpret_cast<volatile uint32_t*>(cmd_ctx.cmd_specific_ctx.local_sem_ctx.address) == cmd_ctx.cmd_specific_ctx.local_sem_ctx.value) {
+            if (*reinterpret_cast<volatile uint32_t *>(cmd_ctx.src_addr_info.address) == cmd_ctx.cmd_specific_ctx.inline_value_ctx.value) {
                 DPRINT << "Completing command\n";
                 cmd_ctx.complete_current_command();
             }
-            break;
+        break;
         default:
             ASSERT(false);
             break;
@@ -750,8 +888,8 @@ void kernel_main() {
 
     // for testing only - delete later and implement this as a directly passed in command :D
     const uint32_t a_packet_header_addr = get_write_ptr(cb0_id);
-    size_t fabric_teardown_arg_idx = fabric_connection.is_logically_connected() ? get_arg_val<uint32_t>(arg_idx++) : 0;
-    DPRINT << "Fabric teardown arg idx: " << (uint32_t)fabric_teardown_arg_idx << "\n";
+    // size_t fabric_teardown_arg_idx = fabric_connection.is_logically_connected() ? get_arg_val<uint32_t>(arg_idx++) : 0;
+    // DPRINT << "Fabric teardown arg idx: " << (uint32_t)fabric_teardown_arg_idx << "\n";
     //////////////
 
     #ifdef DEBUG_PRINT_ENABLED
@@ -808,15 +946,15 @@ void kernel_main() {
 
     if (fabric_connection.is_logically_connected()) {
         /// if testing
-        if (fabric_teardown_arg_idx != 0) {
-            DPRINT << "Tearing down fabric\n";
-            auto& fabric_endpoint = fabric_connection.has_forward_connection() ? fabric_connection.get_forward_connection() : fabric_connection.get_backward_connection();
-            terminate_fabric_endpoints_farthest_to_nearest (
-                fabric_endpoint,
-                a_packet_header_addr,
-                fabric_teardown_arg_idx);
-        }
-        //////////////
+        // if (fabric_teardown_arg_idx != 0) {
+        //     DPRINT << "Tearing down fabric\n";
+        //     auto& fabric_endpoint = fabric_connection.has_forward_connection() ? fabric_connection.get_forward_connection() : fabric_connection.get_backward_connection();
+        //     terminate_fabric_endpoints_farthest_to_nearest (
+        //         fabric_endpoint,
+        //         a_packet_header_addr,
+        //         fabric_teardown_arg_idx);
+        // }
+        // //////////////
 
         fabric_connection.close();
     }

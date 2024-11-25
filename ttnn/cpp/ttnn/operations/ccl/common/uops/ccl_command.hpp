@@ -15,11 +15,55 @@
 
 namespace ttnn {
 namespace ccl {
+namespace v2 {
+    struct TensorSlice {
+        using ords_t = Shape4D<uint32_t>;
+        ords_t tensor_shape;
+        ords_t tensor_slice_shape;
+        ords_t tensor_slice_offset;
+        ords_t worker_slice_shape;
+        ords_t worker_slice_offset;
+
+        TensorSlice(TensorSlice const& rhs) = default;
+        TensorSlice(TensorSlice&& rhs) = default;
+        TensorSlice& operator=(TensorSlice const& rhs) = default;
+        TensorSlice& operator=(TensorSlice&& rhs) = default;
+
+        TensorSlice()=default;
+        TensorSlice(ords_t tensor_shape, ords_t tensor_slice_shape, ords_t tensor_slice_offset, ords_t worker_slice_shape, ords_t worker_slice_offset)
+            : tensor_shape(tensor_shape), tensor_slice_shape(tensor_slice_shape), tensor_slice_offset(tensor_slice_offset), worker_slice_shape(worker_slice_shape), worker_slice_offset(worker_slice_offset) {}
+    };
+}
+
 namespace cmd {
+
+
 
 constexpr std::size_t round_up(std::size_t a, std::size_t multiple) {
     return ((a + multiple - 1) / multiple) * multiple;
 }
+
+// for CclCommandStreamTensorToCB and CclCommandStreamCBToTensor
+using CclCommandStreamTensorSlice = v2::TensorSlice;
+struct CclCommandWaitValue {
+    uint32_t target_value;
+};
+struct CclCommandAtomicInc {
+    uint32_t value;
+    uint32_t wrap_value;
+};
+struct CclCommandInlineReadWrite {
+    uint32_t value;
+};
+struct CclCommandReadWrite {
+    uint32_t size_bytes;
+};
+using CclCommandArgs = std::variant<CclCommandStreamTensorSlice, CclCommandWaitValue, CclCommandAtomicInc, CclCommandInlineReadWrite, CclCommandReadWrite>;
+
+enum SRC_DEST_TYPE : uint8_t {
+    SRC = 0,
+    DEST = 1
+};
 
 enum class CclCommandArgCode : uint8_t {
     // If operating on a per page granularity
@@ -28,8 +72,44 @@ enum class CclCommandArgCode : uint8_t {
     SET_TENSOR_SLICE_OFFSET_IN_PAGES,
     SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES,
     SET_WORKER_PAGES_PER_SLICE,
-    SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES
+    SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES,
+
+    // wait_value, inline read/write
+    SET_TARGET_VALUE,
+    SET_ATOMIC_INC_VALUE,
+
+    // addr type commands
+    SET_ADDRESS_INFO,
+
+    // core descriptor commands
+    SET_CORE_DESCRIPTOR_INFO
 };
+
+struct CclCommandArgHeader {
+    CclCommandArgCode code;
+    uint8_t inline_value0;
+    uint8_t inline_value1;
+    uint8_t inline_value2;
+
+    static CclCommandArgHeader from_uint32(uint32_t val) {
+        CclCommandArgHeader header;
+        header.code = static_cast<CclCommandArgCode>(val & 0xFF);
+        header.inline_value0 = (val >> 8) & 0xFF;
+        header.inline_value1 = (val >> 16) & 0xFF;
+        header.inline_value2 = (val >> 24) & 0xFF;
+        return header;
+    }
+    uint32_t to_uint32() const {
+        uint32_t val = 0;
+        val |= static_cast<uint32_t>(this->code);
+        val |= static_cast<uint32_t>(this->inline_value0) << 8;
+        val |= static_cast<uint32_t>(this->inline_value1) << 16;
+        val |= static_cast<uint32_t>(this->inline_value2) << 24;
+        return val;
+    }
+};
+static_assert(sizeof(CclCommandArgHeader) == sizeof(uint32_t));
+
 
 struct CclCommandTensor {
     Shape4D<uint32_t> tensor_shape;
@@ -47,7 +127,10 @@ template <> struct command_arg_field<CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_I
 template <> struct command_arg_field<CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES>           {  using type = Shape4D<uint32_t>; };
 template <> struct command_arg_field<CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>  {  using type = Shape4D<uint32_t>; };
 template <> struct command_arg_field<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>                 {  using type = uint32_t; };
+template <> struct command_arg_field<CclCommandArgCode::SET_TARGET_VALUE>                           {  using type = uint32_t; };
+template <> struct command_arg_field<CclCommandArgCode::SET_ATOMIC_INC_VALUE>                       {  using type = CclCommandAtomicInc; };
 template <> struct command_arg_field<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>        {  using type = CclCommandTensor; };
+template <> struct command_arg_field<CclCommandArgCode::SET_ADDRESS_INFO>                           {  using type = uint32_t; };
 
 
 template <CclCommandArgCode T>
@@ -221,6 +304,54 @@ struct CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>
     }
 };
 
+template <>
+struct CclCommandArg<CclCommandArgCode::SET_TARGET_VALUE> : public CclCommandArgBase<CclCommandArg<CclCommandArgCode::SET_TARGET_VALUE>, CclCommandArgCode::SET_TARGET_VALUE> {
+
+    static void pack_to(args_elem_t* args, uint32_t value) {
+        args[0] = value;
+    }
+    void pack_to(args_elem_t* args) { pack_to(&args[0], this->value); }
+
+    static void unpack(volatile args_elem_t const* args, CclCommandTensor& out) {
+        unpack_field_without_header(&args[0], out.tensor_shape);
+    }
+    static void unpack(volatile args_elem_t const* args, field_type& out) { out = args[0]; }
+    void unpack(volatile args_elem_t const* args) { this->value = args[0]; }
+};
+
+template <>
+struct CclCommandArg<CclCommandArgCode::SET_ATOMIC_INC_VALUE> : public CclCommandArgBase<CclCommandArg<CclCommandArgCode::SET_ATOMIC_INC_VALUE>, CclCommandArgCode::SET_ATOMIC_INC_VALUE> {
+
+    static void pack_to(args_elem_t* args, CclCommandAtomicInc const& atomic_inc_args) {
+        args[0] = atomic_inc_args.value;
+        args[1] = atomic_inc_args.wrap_value;
+    }
+    void pack_to(args_elem_t* args) { pack_to(&args[0], this->value); }
+
+    static void unpack(volatile args_elem_t const* args, CclCommandAtomicInc& out) {
+        out.value = args[0];
+        out.wrap_value = args[1];
+    }
+    void unpack(volatile args_elem_t const* args) {
+        this->value.value = args[0];
+        this->value.wrap_value = args[1];
+    }
+};
+
+template <>
+struct CclCommandArg<CclCommandArgCode::SET_ADDRESS_INFO> : public CclCommandArgBase<CclCommandArg<CclCommandArgCode::SET_ADDRESS_INFO>, CclCommandArgCode::SET_ADDRESS_INFO> {
+
+    static void pack_to(args_elem_t* args, uint32_t value) {
+        args[0] = value;
+    }
+    void pack_to(args_elem_t* args) { pack_to(&args[0], this->value); }
+
+    static void unpack(volatile args_elem_t const* args, CclCommandTensor& out) {
+        unpack_field_without_header(&args[0], out.tensor_shape);
+    }
+    static void unpack(volatile args_elem_t const* args, field_type& out) { out = args[0]; }
+    void unpack(volatile args_elem_t const* args) { this->value = args[0]; }
+};
 
 // Convenience type aliases
 using tensor_shape_command_arg_t = CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>;
@@ -241,17 +372,27 @@ enum class CclCommandAddrType : uint8_t {
 };
 struct CclCommandAddrSemaphoreId {
     uint32_t semaphore_id;
+    // bool operator==(CclCommandAddrSemaphoreId const& other) const = default;
+    // bool operator!=(CclCommandAddrSemaphoreId const& other) const = default
 };
 struct CclCommandAddrCircularBufferId {
     uint32_t circular_buffer_id;
+    // bool operator==(CclCommandAddrCircularBufferId const& other) const = default;
+    // bool operator!=(CclCommandAddrCircularBufferId const& other) const = default;
 };
 struct CclCommandAddrAbsoluteAddress {
     uint32_t absolute_address;
+    // bool operator==(CclCommandAddrAbsoluteAddress const& other) const = default;
+    // bool operator!=(CclCommandAddrAbsoluteAddress const& other) const = default;
 };
 struct CclCommandAddrRelativeAddress {
     uint32_t relative_address;
+    // bool operator==(CclCommandAddrRelativeAddress const& other) const = default;
+    // bool operator!=(CclCommandAddrRelativeAddress const& other) const = default;
 };
 struct CclCommandAddrNone {
+    // bool operator==(CclCommandAddrNone const& other) const = default;
+    // bool operator!=(CclCommandAddrNone const& other) const = default;
 };
 
 using CclCommandAddrArgs = std::variant<
@@ -280,6 +421,14 @@ struct CclCommandCoreDescriptorTypeNocXY {
 };
 // unused atm
 struct CclCommandCoreDescriptorTypeRectangle {
+    uint32_t to_uint32() const {
+        uint32_t value = 0;
+        value |= (corner_x << 0);
+        value |= (corner_y << 8);
+        value |= (width << 16);
+        value |= (height << 24);
+        return value;
+    }
     uint8_t corner_x;
     uint8_t corner_y;
     uint8_t width;
@@ -312,23 +461,6 @@ enum class CclCommandCode : uint8_t {
 
     INVALID
 };
-using CclCommandStreamTensorSlice = CclCommandTensor;
-using CclCommandStreamTensorToCB = CclCommandStreamTensorSlice;
-using CclCommandStreamCBToTensor = CclCommandStreamTensorSlice;
-struct CclCommandWaitValue {
-    uint32_t target_value;
-};
-struct CclCommandAtomicInc {
-    uint32_t value;
-    uint32_t wrap_value;
-};
-struct CclCommandInlineReadWrite {
-    uint32_t value;
-};
-struct CclCommandReadWrite {
-    uint32_t size_bytes;
-};
-using CclCommandArgs = std::variant<const CclCommandTensor, const CclCommandStreamTensorSlice, const CclCommandStreamTensorToCB, const CclCommandStreamCBToTensor, const CclCommandWaitValue, const CclCommandAtomicInc, const CclCommandInlineReadWrite, const CclCommandReadWrite>;
 
 
 enum CclCommandDestType : uint8_t {
@@ -391,21 +523,47 @@ struct CclCommandHeader {
         command_dest_args.local_only = local_only_args;
     }
 
-    static CclCommandHeader from_uint32(uint32_t const& cmd_header) {
+    static CclCommandHeader from_uint32(uint32_t cmd_header) {
         CclCommandHeader decoded;
-        decoded.code = static_cast<CclCommandCode>(cmd_header & 0xFF);
-        decoded.arg_count = (cmd_header >> 8) & 0xF;
+        reinterpret_cast<uint32_t*>(&decoded)[0] = cmd_header;
         return decoded;
+        // decoded.code = static_cast<CclCommandCode>(cmd_header & 0xFF);
+        // decoded.dest_type = static_cast<CclCommandDestType>((cmd_header >> 6) & 0x3);
+        // switch (decoded.dest_type) {
+        //     case CclCommandDestType::CHIP_UNICAST:
+        //         decoded.command_dest_args.unicast = UnicastCommandDestArgs{static_cast<uint8_t>((cmd_header >> 16) & 0xFF), static_cast<bool>((cmd_header >> 24) & 0x1)};
+        //         break;
+        //     case CclCommandDestType::CHIP_MULTICAST:
+        //         decoded.command_dest_args.multicast = MulticastCommandDestArgs{static_cast<uint8_t>((cmd_header >> 16) & 0xFF), static_cast<uint8_t>((cmd_header >> 24) & 0xFF)};
+        //         break;
+        //     default:
+        //         break;
+        // }
+        // decoded.arg_count = (cmd_header >> 8) & 0xF;
+        // return decoded;
     }
 
     static uint32_t to_uint32(CclCommandHeader const& cmd_header) {
         uint32_t encoded = 0;
         encoded = (uint8_t)(cmd_header.code);
-        encoded = encoded | (cmd_header.arg_count << 8);
+        encoded |= (cmd_header.dest_type << 6);
+        encoded |= (cmd_header.arg_count << 8);
+        switch (cmd_header.dest_type) {
+            case CclCommandDestType::CHIP_UNICAST:
+                encoded |= (cmd_header.command_dest_args.unicast.distance_in_hops << 16);
+                encoded |= (cmd_header.command_dest_args.unicast.is_forward_direction << 24);
+                break;
+            case CclCommandDestType::CHIP_MULTICAST:
+                encoded |= (cmd_header.command_dest_args.multicast.num_targets_forward_direction << 16);
+                encoded |= (cmd_header.command_dest_args.multicast.num_targets_backward_direction << 24);
+                break;
+            default:
+                break;
+        };
         return encoded;
     }
     uint32_t to_uint32() const {
-        return *reinterpret_cast<uint32_t const*>(this);
+        return to_uint32(*this);
     }
 
     UnicastCommandDestArgs get_unicast_dest_args() const {

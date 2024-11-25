@@ -15,6 +15,8 @@
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp"
 #include "tt_metal/host_api.hpp"
 
+#include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_host_commands.hpp"
+
 namespace ttnn {
 namespace ccl {
 namespace worker_detail {
@@ -52,6 +54,76 @@ size_t get_volume(tt_xy_pair const& shape) {
     return shape.x * shape.y;
 }
 
+template <cmd::CclCommandArgCode code>
+struct tensor_slice_command_arg_field {
+    using type = std::nullptr_t;
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES> {
+    static auto get_value(v2::TensorSlice const& s) { return s.tensor_shape; };
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES> {
+    static auto get_value(v2::TensorSlice const& s) { return s.tensor_slice_shape; };
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES> {
+    static auto get_value(v2::TensorSlice const& s) { return s.tensor_slice_offset; };
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES> {
+    static auto get_value(v2::TensorSlice const& s) { return s.worker_slice_offset; };
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE> {
+    static auto get_value(v2::TensorSlice const& s) { return get_volume(s.worker_slice_shape); };
+};
+template <>
+struct tensor_slice_command_arg_field<cmd::CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES> {
+    static auto get_value(v2::TensorSlice const& s) {
+        return ttnn::ccl::cmd::CclCommandTensor{
+            to_4d_shape(s.tensor_shape),
+            to_4d_shape(s.tensor_slice_shape),
+            to_4d_offset(s.tensor_slice_offset),
+            to_4d_offset(s.worker_slice_offset),
+            get_volume(s.worker_slice_shape)};
+    };
+};
+
+template <ttnn::ccl::cmd::CclCommandArgCode arg_code>
+void add_ccl_command_arg_to_runtime_args(v2::TensorSlice const& tensor_slice, std::vector<uint32_t>& rt_args_out) {
+
+    rt_args_out.push_back(static_cast<uint32_t>(arg_code));
+    auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
+    log_trace(tt::LogOp, "Emitting {} args for tensor_shape field", num_words_for_args);
+    rt_args_out.resize(rt_args_out.size() + num_words_for_args);
+
+    ttnn::ccl::cmd::CclCommandArg<arg_code>::pack_to(
+        &rt_args_out[rt_args_out.size() - num_words_for_args],
+        tensor_slice_command_arg_field<arg_code>::get_value(tensor_slice)
+    );
+
+    for (std::size_t j = rt_args_out.size() - num_words_for_args; j < rt_args_out.size(); j++) {
+        log_trace(tt::LogOp, "\t{}", rt_args_out[j]);
+    }
+}
+template <>
+void add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>(v2::TensorSlice const& tensor_slice, std::vector<uint32_t>& rt_args_out) {
+
+    rt_args_out.push_back(static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE));
+    auto num_words_for_args = 1;
+    log_trace(tt::LogOp, "Emitting {} args for tensor_shape field", num_words_for_args);
+    rt_args_out.resize(rt_args_out.size() + num_words_for_args);
+
+    ttnn::ccl::cmd::CclCommandArg<ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::pack_to(
+        &rt_args_out[rt_args_out.size() - num_words_for_args],
+        tensor_slice_command_arg_field<ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::get_value(tensor_slice)
+    );
+
+    for (std::size_t j = rt_args_out.size() - num_words_for_args; j < rt_args_out.size(); j++) {
+        log_trace(tt::LogOp, "\t{}", rt_args_out[j]);
+    }
+}
 
 
 template <typename TensorSliceType>
@@ -202,6 +274,345 @@ void generate_ccl_slice_sequence_commands_impl(
 }
 
 
+/*
+ * Number of CCL command arguments generated - note that this does not necessarily match
+ * the number of runtime args generated.
+ */
+size_t generate_ccl_tensor_slice_command_args(
+    std::optional<v2::TensorSlice> const& last_tensor_slice,
+    v2::TensorSlice const& current_tensor_slice,
+    std::vector<uint32_t>& args_out) {
+    // Copy the header
+    std::size_t num_command_args_added = 0;
+    if (!last_tensor_slice.has_value()) {
+        const std::size_t args_index_old = args_out.size();
+        // push back Command Header
+        // push back arg 0 header
+        add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>(current_tensor_slice, args_out);
+        const size_t args_index_new = args_out.size();
+        // We can reused cached values for the first slice
+        num_command_args_added++;
+    } else {
+        auto const& last_slice = last_tensor_slice.value();
+        const std::size_t args_index_old = args_out.size();
+        auto header_index = args_out.size();
+
+        // tensor shape
+        if (last_slice.tensor_shape != current_tensor_slice.tensor_shape) {
+            add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>(current_tensor_slice, args_out);
+            num_command_args_added++;
+        }
+
+        // tensor slice shape
+        if (last_slice.tensor_slice_shape != current_tensor_slice.tensor_slice_shape) {
+            add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES>(current_tensor_slice, args_out);
+            num_command_args_added++;
+        }
+
+        // tensor slice offset
+        if (last_slice.tensor_slice_offset != current_tensor_slice.tensor_slice_offset) {
+            add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES>(current_tensor_slice, args_out);
+            num_command_args_added++;
+        }
+
+        // worker slice offset
+        if (last_slice.worker_slice_offset != current_tensor_slice.worker_slice_offset) {
+            add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>(current_tensor_slice, args_out);
+            num_command_args_added++;
+        }
+
+        // worker_pages_per_slice
+        if (last_slice.worker_slice_shape != current_tensor_slice.worker_slice_shape) {
+            add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>(current_tensor_slice, args_out);
+            num_command_args_added++;
+        }
+    }
+
+    return num_command_args_added;
+}
+
+
+// TODO: commonize with all uncached arg types (e.g. this can be commonized with atomic inc arg generation)
+size_t generate_ccl_wait_value_command_args(
+    ttnn::ccl::cmd::CclCommandWaitValue const& wait_value_args,
+    std::vector<uint32_t>& args_out) {
+    auto const arg_code = ttnn::ccl::cmd::CclCommandArgCode::SET_TARGET_VALUE;
+    ttnn::ccl::cmd::CclCommandArgHeader hdr;
+    hdr.code = arg_code;
+    hdr.inline_value0 = static_cast<uint8_t>(true);
+    hdr.inline_value1 = wait_value_args.target_value;
+    args_out.push_back(hdr.to_uint32());
+    log_trace(tt::LogOp, "Emitting header only for for wait_value field");
+    // args_out.resize(args_out.size() + ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words());
+    // auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
+    // log_trace(tt::LogOp, "Emitting {} args for target_value field", num_words_for_args);
+    // static_assert(ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words() == 1);
+
+    // ttnn::ccl::cmd::CclCommandArg<arg_code>::pack_to(
+    //     &args_out[args_out.size() - num_words_for_args],
+    //     wait_value_args.target_value
+    // );
+    return 1;
+}
+
+size_t generate_ccl_atomic_inc_command_args(
+    ttnn::ccl::cmd::CclCommandAtomicInc const& atomic_inc_args,
+    std::vector<uint32_t>& args_out) {
+    auto const arg_code = ttnn::ccl::cmd::CclCommandArgCode::SET_ATOMIC_INC_VALUE;
+    ttnn::ccl::cmd::CclCommandArgHeader hdr;
+    hdr.code = arg_code;
+    hdr.inline_value0 = static_cast<uint8_t>(true);
+    hdr.inline_value1 = atomic_inc_args.value;
+    TT_FATAL(atomic_inc_args.value < std::numeric_limits<uint8_t>::max(), "Atomic increment value is too large: {}", atomic_inc_args.value);
+    args_out.push_back(hdr.to_uint32());//static_cast<uint32_t>(arg_code));
+
+    // args_out.resize(args_out.size() + ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words());
+    // auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
+    log_trace(tt::LogOp, "Emitting header only for for atomic_inc field");
+    // log_trace(tt::LogOp, "Emitting {} args for atomic_inc field", num_words_for_args);
+    // static_assert(ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words() == 2);
+
+    // ttnn::ccl::cmd::CclCommandArg<arg_code>::pack_to(
+    //     &args_out[args_out.size() - num_words_for_args],
+    //     atomic_inc_args
+    // );
+    return 1;
+}
+
+
+
+/*
+ * Returns the number of ccl command args added
+ */
+size_t generate_ccl_address_info_command_args(
+    std::optional<std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs>> const& last_addr_type,
+    std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs> const& current_addr_type_args,
+    ttnn::ccl::cmd::SRC_DEST_TYPE src_dest_type,
+    std::vector<uint32_t>& args_out) {
+    auto requires_args_to_be_generated = [](auto const& last_addr_type, auto const& current_addr_type_args) {
+        bool different_type_or_args = !last_addr_type.has_value();
+        different_type_or_args = different_type_or_args || (last_addr_type.value().first != current_addr_type_args.first);
+        different_type_or_args = different_type_or_args || (last_addr_type.value().second.index() != current_addr_type_args.second.index());
+        if (different_type_or_args) {
+            return true;
+        }
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrSemaphoreId>(current_addr_type_args.second)) {
+            auto const& last_semaphore_id = std::get<ttnn::ccl::cmd::CclCommandAddrSemaphoreId>(last_addr_type.value().second);
+            auto const& current_semaphore_id = std::get<ttnn::ccl::cmd::CclCommandAddrSemaphoreId>(current_addr_type_args.second);
+            return last_semaphore_id.semaphore_id != current_semaphore_id.semaphore_id;
+        }
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second)) {
+            auto const& last_circular_buffer_id = std::get<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(last_addr_type.value().second);
+            auto const& current_circular_buffer_id = std::get<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second);
+            return last_circular_buffer_id.circular_buffer_id != current_circular_buffer_id.circular_buffer_id;
+        }
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(current_addr_type_args.second)) {
+            auto const& last_absolute_address = std::get<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(last_addr_type.value().second);
+            auto const& current_absolute_address = std::get<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(current_addr_type_args.second);
+            return last_absolute_address.absolute_address != current_absolute_address.absolute_address;
+        }
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrRelativeAddress>(current_addr_type_args.second)) {
+            auto const& last_relative_address = std::get<ttnn::ccl::cmd::CclCommandAddrRelativeAddress>(last_addr_type.value().second);
+            auto const& current_relative_address = std::get<ttnn::ccl::cmd::CclCommandAddrRelativeAddress>(current_addr_type_args.second);
+            return last_relative_address.relative_address != current_relative_address.relative_address;
+        }
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrNone>(current_addr_type_args.second)) {
+            return false;
+        }
+        return true;
+    };
+
+    size_t num_ccl_command_args_added = 0;
+    if (requires_args_to_be_generated(last_addr_type, current_addr_type_args)) {
+        const size_t header_index = args_out.size();
+        args_out.push_back(0);
+        ttnn::ccl::cmd::CclCommandArgHeader header;
+        header.code = ttnn::ccl::cmd::CclCommandArgCode::SET_ADDRESS_INFO;
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(current_addr_type_args.second)) {
+            log_trace(tt::LogOp, "Emitting {} args for absolute_address field", 2);
+            header.inline_value0 = src_dest_type;
+            header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::ABSOLUTE_ADDRESS);
+
+            auto const& absolute_address = std::get<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(current_addr_type_args.second);
+            args_out.push_back(absolute_address.absolute_address);
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrRelativeAddress>(current_addr_type_args.second)) {
+            log_trace(tt::LogOp, "Emitting {} args for relative_address field at index {}", 2, header_index);
+            header.inline_value0 = src_dest_type;
+            header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::RELATIVE_ADDRESS);
+
+            auto const& relative_address = std::get<ttnn::ccl::cmd::CclCommandAddrRelativeAddress>(current_addr_type_args.second);
+            args_out.push_back(relative_address.relative_address);
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrSemaphoreId>(current_addr_type_args.second)) {
+            log_trace(tt::LogOp, "Emitting {} args for semaphore_id field at index {}", 1, header_index);
+            header.inline_value0 = src_dest_type;
+            header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID);
+
+            auto const& semaphore_id = std::get<ttnn::ccl::cmd::CclCommandAddrSemaphoreId>(current_addr_type_args.second);
+            header.inline_value2 = semaphore_id.semaphore_id;
+            // args_out.push_back(semaphore_id.semaphore_id);
+            // header.inline_value1 = semaphore_id.semaphore_id;
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second)) {
+            log_trace(tt::LogOp, "Emitting {} args for circular_buffer_id field at index {}", 1, header_index);
+            header.inline_value0 = src_dest_type;
+            header.inline_value1 = static_cast<uint8_t>(ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID);
+
+            auto const& circular_buffer_id = std::get<ttnn::ccl::cmd::CclCommandAddrCircularBufferId>(current_addr_type_args.second);
+            header.inline_value2 = circular_buffer_id.circular_buffer_id;
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrNone>(current_addr_type_args.second)) {
+            // do nothing
+        } else {
+            TT_THROW("Unsupported address type: {}", static_cast<int>(current_addr_type_args.first));
+        }
+        args_out[header_index] = header.to_uint32();
+        num_ccl_command_args_added++;
+    }
+
+    return num_ccl_command_args_added;
+}
+
+
+size_t generate_ccl_core_descriptor_info_command_args(
+    std::optional<std::pair<ttnn::ccl::cmd::CclCommandCoreDescriptorType, ttnn::ccl::cmd::CclCommandCoreDescriptorArgs>> const& last_core_descriptor,
+    std::pair<ttnn::ccl::cmd::CclCommandCoreDescriptorType, ttnn::ccl::cmd::CclCommandCoreDescriptorArgs> const& current_core_descriptor,
+    std::vector<uint32_t>& args_out) {
+    size_t num_ccl_command_args_added = 0;
+    bool requires_update_to_args = !last_core_descriptor.has_value() || (last_core_descriptor.value().first != current_core_descriptor.first);
+    requires_update_to_args = requires_update_to_args || (last_core_descriptor.value().second.index() != current_core_descriptor.second.index());
+    if (!requires_update_to_args) {
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeAddrgen>(current_core_descriptor.second)) {
+            requires_update_to_args = false;
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeLocal>(current_core_descriptor.second)) {
+            requires_update_to_args = true;
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second)) {
+            auto const& last_noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(last_core_descriptor.value().second);
+            auto const& current_noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second);
+            requires_update_to_args = (last_noc_xy.x != current_noc_xy.x) || (last_noc_xy.y != current_noc_xy.y);
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second)) {
+            auto const& last_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(last_core_descriptor.value().second);
+            auto const& current_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second);
+            requires_update_to_args = (last_rectangle.corner_x != current_rectangle.corner_x) ||
+                                      (last_rectangle.corner_y != current_rectangle.corner_y) ||
+                                      (last_rectangle.width != current_rectangle.width) ||
+                                      (last_rectangle.height != current_rectangle.height);
+        }
+    }
+    if (requires_update_to_args) {
+        const size_t header_index = args_out.size();
+        log_trace(tt::LogOp, "Emitting {} args for core_descriptor field at index {}", 1, header_index);
+        args_out.push_back(0);//static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandArgCode::SET_ADDRESS_INFO));
+        ttnn::ccl::cmd::CclCommandArgHeader hdr;
+        hdr.code = ttnn::ccl::cmd::CclCommandArgCode::SET_CORE_DESCRIPTOR_INFO;
+        hdr.inline_value0 = static_cast<uint8_t>(current_core_descriptor.first);
+        if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second)) {
+            auto const& noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second);
+            hdr.inline_value1 = noc_xy.x;
+            hdr.inline_value2 = noc_xy.y;
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second)) {
+            auto const& rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second);
+            args_out.push_back(rectangle.to_uint32());
+        }
+        args_out[header_index] = hdr.to_uint32();
+        num_ccl_command_args_added++;
+    }
+    return num_ccl_command_args_added;
+}
+
+
+void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream, std::vector<uint32_t>& rt_args_out) {
+    std::optional<v2::TensorSlice> last_tensor_slice = std::nullopt;
+    std::optional<std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs>> last_src_addr_type = std::nullopt;
+    std::optional<std::pair<ttnn::ccl::cmd::CclCommandAddrType, ttnn::ccl::cmd::CclCommandAddrArgs>> last_dest_addr_type = std::nullopt;
+    std::optional<std::pair<ttnn::ccl::cmd::CclCommandCoreDescriptorType, ttnn::ccl::cmd::CclCommandCoreDescriptorArgs>> last_core_descriptor = std::nullopt;
+    for (size_t i = 0; i < ccl_command_stream.size(); i++) {
+        auto const& command = ccl_command_stream[i];
+
+        // Set aside the placeholder rt arg for the command header
+        const size_t command_header_rt_arg_index = rt_args_out.size();
+        static_assert(sizeof(ttnn::ccl::cmd::CclCommandHeader) == sizeof(uint32_t));
+        const size_t old_rt_args_start_index = rt_args_out.size();
+        rt_args_out.push_back(0);
+
+        // populate the body (ccl command args)of the command
+        size_t num_ccl_command_args_added = 0;
+        switch (command.command_code) {
+            case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
+            case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB: {
+                auto const& current_tensor_slice = std::get<ttnn::ccl::cmd::CclCommandStreamTensorSlice>(command.command_args);
+                num_ccl_command_args_added += generate_ccl_tensor_slice_command_args(
+                    last_tensor_slice,
+                    current_tensor_slice,
+                    rt_args_out);
+                last_tensor_slice = current_tensor_slice;
+            } break;
+
+            case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
+                num_ccl_command_args_added += generate_ccl_atomic_inc_command_args(
+                    std::get<ttnn::ccl::cmd::CclCommandAtomicInc>(command.command_args),
+                    rt_args_out);
+                break;
+            case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
+                num_ccl_command_args_added += generate_ccl_wait_value_command_args(
+                    std::get<ttnn::ccl::cmd::CclCommandWaitValue>(command.command_args),
+                    rt_args_out);
+                break;
+
+            case ttnn::ccl::cmd::CclCommandCode::STREAM_EDM_TO_TENSOR:
+            // case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM:
+                TT_THROW("CCL command STREAM_EDM_TO_TENSOR is not useable, supported, or intended to be supported in CCL v2. This command is deprecated.");
+                break;
+                TT_THROW("CCL command STREAM_TENSOR_TO_EDM is not useable, supported, or intended to be supported in CCL v2. This command is deprecated.");
+                break;
+
+            default:
+                TT_THROW("Unsupported CCL command code: {}. Support missing", static_cast<int>(command.command_code));
+                break;
+        }
+
+        // populate the src_addr_type
+        num_ccl_command_args_added += generate_ccl_address_info_command_args(
+            last_src_addr_type,
+            {command.source_addr_type, command.source_addr_args},
+            ttnn::ccl::cmd::SRC_DEST_TYPE::SRC,
+            rt_args_out);
+        last_src_addr_type = {command.source_addr_type, command.source_addr_args};
+
+        // populate the dest_addr_type
+        num_ccl_command_args_added += generate_ccl_address_info_command_args(
+            last_dest_addr_type,
+            {command.dest_addr_type, command.dest_addr_args},
+            ttnn::ccl::cmd::SRC_DEST_TYPE::DEST,
+            rt_args_out);
+        last_dest_addr_type = {command.dest_addr_type, command.dest_addr_args};
+        // populate the core_desc_type
+        num_ccl_command_args_added += generate_ccl_core_descriptor_info_command_args(
+            last_core_descriptor,
+            {command.core_desc_type, command.core_desc_args},
+            rt_args_out);
+        last_core_descriptor = {command.core_desc_type, command.core_desc_args};
+
+
+        // populate the fabric_transfer_type
+        // Handled by header
+
+        rt_args_out[command_header_rt_arg_index] =
+            static_cast<uint32_t>(ttnn::ccl::cmd::CclCommandHeader::to_uint32(ttnn::ccl::cmd::CclCommandHeader{
+                command.command_code,
+                command.fabric_transfer_args,
+                num_ccl_command_args_added,
+            }));
+        log_trace(tt::LogOp, "Emitting command_header at index {}. code={}", command_header_rt_arg_index, command.command_code);
+
+        const size_t new_rt_args_start_index = rt_args_out.size();
+        std::stringstream ss; ss << "ccl_send command " << i << " has " << new_rt_args_start_index - old_rt_args_start_index << " args:\n";
+        for (std::size_t j = old_rt_args_start_index; j < new_rt_args_start_index; j++) {
+            ss << "\targ " << j << ":" << rt_args_out[j] << "\n";
+        }
+        log_trace(tt::LogOp, "{}", ss.str());
+
+    }
+
+}
+
 void generate_ccl_slice_sequence_commands(std::vector<TensorSlice> const& slices, ttnn::ccl::cmd::CclCommandCode command_type, std::vector<uint32_t>& args_out) {
     generate_ccl_slice_sequence_commands_impl(slices, command_type, args_out, ttnn::ccl::cmd::LocalOnlyCommandDestArgs{});
 }
@@ -274,6 +685,87 @@ KernelHandle generate_multi_command_stream_kernel_ct_args(
 void generate_rt_args_from_low_level_host_ccl_commands(std::vector<ttnn::ccl::cmd::CclCommandArgs> const& commands, std::vector<uint32_t>& rt_args_out) {
     // for (auto const& command : commands) {
 
+}
+
+void generate_multi_input_command_stream_kernel_rt_args(
+    Program& program,
+    KernelHandle kernel_id,
+    std::vector<const Tensor*> const& tensors,
+    std::vector<size_t> const& page_sizes,
+    Device* device,
+    uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
+    CoreRangeSet const& worker_core_range,
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream0,
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream1,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
+    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections
+) {
+    for (size_t i = 0; i < tensors.size(); i++) {
+        TT_FATAL(tensors[i] != nullptr, "Tensor at index {} is nullptr", i);
+    }
+
+    TT_FATAL(tensors.size() > 0 && tensors.size() <= 2, "Size mismatch between tensors and cb_ids");
+    std::array<const std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>*, 2> command_streams = {
+        &ccl_command_stream0, &ccl_command_stream1
+    };
+    // RT ARGS
+    const size_t num_command_streams = tensors.size();
+    auto command_stream_start_arg_indices = std::vector<size_t>(num_command_streams, 0);
+    std::vector<uint32_t> rt_args;
+    rt_args.reserve(100);
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(tensors[i]->buffer()->address());
+    }
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(command_streams[i]->size()); // input_tensor_0_read_command_slices
+        command_stream_start_arg_indices[i] = rt_args.size();
+        rt_args.push_back(0); // in0_command_start_offset
+    }
+    rt_args.push_back(num_pages_per_edm_buffer);
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args.push_back(page_sizes[i]); // in0
+    }
+
+    for (size_t i = 0; i < num_command_streams; i++) {
+        std::ranges::copy(ttnn::ccl::emit_address_generator_runtime_args(device, *tensors[i]), std::back_inserter(rt_args));
+    }
+
+    // TODO: Handle teardown signalling
+    rt_args.push_back(forward_fabric_connections.has_value());
+    if (forward_fabric_connections.has_value()) {
+        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        append_worker_to_fabric_edm_sender_rt_args(forward_fabric_connections.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, rt_args);
+    }
+    rt_args.push_back(backward_fabric_connections.has_value());
+    if (backward_fabric_connections.has_value()) {
+        auto sender_worker_flow_control_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        auto sender_worker_buffer_index_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
+        append_worker_to_fabric_edm_sender_rt_args(backward_fabric_connections.value(), sender_worker_flow_control_semaphore_id, sender_worker_buffer_index_semaphore_id, rt_args);
+    }
+    // size_t fabric_teardown_arg_idx = 0;
+    // if (edm_termination_infos.has_value()) {
+    //     fabric_teardown_arg_idx = rt_args.size();
+    //     rt_args.push_back(0);
+    // }
+
+    for (size_t i = 0; i < num_command_streams; i++) {
+        rt_args[command_stream_start_arg_indices[i]] = rt_args.size();
+        generate_ccl_command_stream_to_kernel_args((*command_streams[i]), rt_args);
+    }
+
+
+    // if (edm_termination_infos.has_value()) {
+    //     rt_args[fabric_teardown_arg_idx] = rt_args.size();
+    //     get_runtime_args_for_edm_termination_infos(edm_termination_infos.value(), rt_args);
+    // }
+
+    log_trace(tt::LogTest, "\tMulti-input command processor RT Args");
+    for (size_t i = 0; i < rt_args.size(); i++) {
+        auto const& arg = rt_args[i];
+        log_trace(tt::LogTest, "\t\t{}: {}", i, arg);
+    }
+    tt::tt_metal::SetRuntimeArgs(program, kernel_id, worker_core_range, rt_args);
 }
 
 
