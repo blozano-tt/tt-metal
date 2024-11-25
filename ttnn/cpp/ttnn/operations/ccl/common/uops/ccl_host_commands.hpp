@@ -33,6 +33,8 @@ struct CclHostLowLevelWorkerCommand {
     ttnn::ccl::cmd::CclCommandDestArgs fabric_transfer_args;
 };
 
+using CclHostLowLevelCommandSequence = std::vector<CclHostLowLevelWorkerCommand>;
+
 namespace uops {
 
 [[nodiscard]] CclHostLowLevelWorkerCommand build_read_tensor_slice_to_cb_for_eventual_fabric_write(ttnn::ccl::v2::TensorSlice const& slice, size_t cb_id);

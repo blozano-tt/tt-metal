@@ -478,10 +478,10 @@ operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric 
     auto const remote_output_tensor_worker_slices = generate_worker_slices(topology_config.line_size(), num_links, remote_output_tensor, dim);
     auto const input_from_remote_tensor_worker_slices = generate_worker_slices(topology_config.line_size(), num_links, input_tensor_from_remote, dim);
 
-    auto const [input_tensor_forward_direction_commands_per_worker, input_tensor_backward_direction_commands_per_worker] = split_commands_by_direction(local_input_tensor_worker_slices, topology_config);
-    auto const [from_remote_input_tensor_forward_direction_commands_per_worker, from_remote_input_tensor_backward_direction_commands_per_worker] = split_commands_by_direction(input_from_remote_tensor_worker_slices, topology_config);
-    auto const [local_output_tensor_forward_direction_commands_per_worker, local_output_tensor_backward_direction_commands_per_worker] = split_commands_by_direction(local_output_tensor_worker_slices, topology_config);
-    auto const [remote_output_tensor_forward_direction_commands_per_worker, remote_output_tensor_backward_direction_commands_per_worker] = split_commands_by_direction(remote_output_tensor_worker_slices, topology_config);
+    auto const [input_tensor_forward_direction_command_slices_per_worker, input_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(local_input_tensor_worker_slices, topology_config);
+    auto const [from_remote_input_tensor_forward_direction_command_slices_per_worker, from_remote_input_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(input_from_remote_tensor_worker_slices, topology_config);
+    auto const [local_output_tensor_forward_direction_command_slices_per_worker, local_output_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(local_output_tensor_worker_slices, topology_config);
+    auto const [remote_output_tensor_forward_direction_command_slices_per_worker, remote_output_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(remote_output_tensor_worker_slices, topology_config);
     // TODO: Populate the command sequences for each reader/writer kernel
     TT_FATAL(worker_cores.size() % 2 == 0, "Internal error: Reduce scatter worker cores must be an even count for line topology");
     const size_t num_workers_per_direction = worker_cores.size() / 2;
@@ -492,10 +492,10 @@ operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric 
         auto const &backward_direction_core = worker_cores.at(i + num_workers_per_direction);
         std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections = topology_config.is_last_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD) ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD)) : std::nullopt;
         std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections = topology_config.is_last_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD) ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD)) : std::nullopt;
-        auto const& local_input_reader_forward_commands = input_tensor_forward_direction_commands_per_worker.at(i);
-        auto const& local_input_reader_backward_commands = input_tensor_backward_direction_commands_per_worker.at(i);
-        auto const& from_remote_input_reader_forward_commands = from_remote_input_tensor_forward_direction_commands_per_worker.at(i);
-        auto const& from_remote_input_reader_backward_commands = from_remote_input_tensor_backward_direction_commands_per_worker.at(i);
+        auto const& local_input_reader_forward_commands_slices = input_tensor_forward_direction_command_slices_per_worker.at(i);
+        auto const& local_input_reader_backward_commands_slices = input_tensor_backward_direction_command_slices_per_worker.at(i);
+        auto const& from_remote_input_reader_forward_commands_slices = from_remote_input_tensor_forward_direction_command_slices_per_worker.at(i);
+        auto const& from_remote_input_reader_backward_commands_slices = from_remote_input_tensor_backward_direction_command_slices_per_worker.at(i);
         // forward direction (reader)
         generate_multi_command_stream_kernel_rt_args(
             program,
