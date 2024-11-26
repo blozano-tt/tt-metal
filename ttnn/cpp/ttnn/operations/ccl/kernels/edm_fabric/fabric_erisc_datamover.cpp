@@ -719,6 +719,7 @@ void run_fabric_edm_main_loop(
 }
 
 void kernel_main() {
+    // return;
     //
     // COMMON CT ARGS (not specific to sender or receiver)
     //

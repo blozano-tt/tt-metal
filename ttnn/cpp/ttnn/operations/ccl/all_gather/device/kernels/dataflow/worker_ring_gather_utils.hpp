@@ -576,7 +576,7 @@ FORCE_INLINE std::pair<uint64_t, size_t> get_noc_addr_and_contiguous_pages(
 }
 
 template <tt::tt_metal::TensorMemoryLayout TENSOR_LAYOUT, tt::tt_metal::Layout MEM_LAYOUT, typename AddrGen>
-FORCE_INLINE std::pair<uint64_t, size_t> get_noc_addr_and_contiguous_pages_for_fabric_write(
+FORCE_INLINE std::pair<uint64_t, uint16_t> get_noc_addr_and_contiguous_pages_for_fabric_write(
     uint32_t curr_page_idx,
     const uint32_t offset_into_worker_slice,
     const ttnn::ccl::Shape4D<uint32_t>& offset_worker_slice,

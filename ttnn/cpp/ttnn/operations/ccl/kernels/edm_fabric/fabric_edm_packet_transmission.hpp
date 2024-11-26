@@ -153,12 +153,15 @@ void execute_chip_unicast_to_local_chip(volatile tt::fabric::PacketHeader *const
 void update_packet_header_for_next_hop(volatile tt::fabric::PacketHeader * packet_header) {
     switch (packet_header->chip_send_type) {
         case tt::fabric::CHIP_UNICAST: {
+            ASSERT(packet_header->routing_fields.chip_unicast.distance_in_hops > 0);
             packet_header->routing_fields.chip_unicast.distance_in_hops--;
         } break;
         case tt::fabric::CHIP_MULTICAST: {
             if (packet_header->routing_fields.chip_mcast.start_distance_in_hops == DESTINATION_HOP_COUNT) {
+            ASSERT(packet_header->routing_fields.chip_mcast.range_hops > 0);
                 packet_header->routing_fields.chip_mcast.range_hops--;
             } else {
+                ASSERT(packet_header->routing_fields.chip_mcast.start_distance_in_hops > 0);
                 packet_header->routing_fields.chip_mcast.start_distance_in_hops--;
             }
         } break;

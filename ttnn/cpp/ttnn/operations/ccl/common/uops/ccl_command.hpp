@@ -567,13 +567,13 @@ struct CclCommandHeader {
         return to_uint32(*this);
     }
 
-    UnicastCommandDestArgs get_unicast_dest_args() const {
+    UnicastCommandDestArgs const& get_unicast_dest_args() const {
         return command_dest_args.unicast;
     }
-    MulticastCommandDestArgs get_multicast_dest_args() const {
+    MulticastCommandDestArgs const& get_multicast_dest_args() const {
         return command_dest_args.multicast;
     }
-    LocalOnlyCommandDestArgs get_local_only_dest_args() const {
+    LocalOnlyCommandDestArgs const& get_local_only_dest_args() const {
         return command_dest_args.local_only;
     }
 

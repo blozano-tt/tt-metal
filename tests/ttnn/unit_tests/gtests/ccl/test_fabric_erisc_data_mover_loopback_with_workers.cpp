@@ -723,10 +723,12 @@ bool RunLocalTestWithMultiInputReaders(
         if (std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args)) {
             log_info(tt::LogTest, "Unicast command dest args. Distance in hops: {}", std::get<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args).distance_in_hops);
             output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args).distance_in_hops;
+            TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
             TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_UNICAST);
         } else if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
             log_info(tt::LogTest, "Multicast command dest args. Number of targets forward direction: {}", std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction);
             output_tensor_dest_device_index = std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction;
+            TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
             TT_ASSERT(test_mode == TwoInputReaderKernelWriteMode::FABRIC_MULTICAST);
         }
         line_fabric = ttnn::ccl::EdmLineFabricOpInterface(devices, program_ptrs, 1);
@@ -742,8 +744,24 @@ bool RunLocalTestWithMultiInputReaders(
     auto output_tensor_dest_device = devices.at(output_tensor_dest_device_index);
     auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
     auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
+    TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
     auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
     auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
+    std::vector<Tensor> extra_output0_tensors;
+    std::vector<Tensor> extra_output1_tensors;
+    if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
+        for (size_t c = 1; c < std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction; c++) {
+            log_info(tt::LogTest, "Device[{}] ID: {}", c, devices.at(c)->id());
+            if (c == output_tensor_dest_device_index) {
+                continue;
+            }
+            extra_output0_tensors.push_back(output_tensor0.to(devices.at(c), output_tensor0_mem_config));
+            extra_output1_tensors.push_back(output_tensor1.to(devices.at(c), output_tensor1_mem_config));
+            TT_ASSERT(extra_output0_tensors.back().buffer()->address() == output_tensor0_device.buffer()->address(), "Extra output tensors must have the same address");
+            TT_ASSERT(extra_output1_tensors.back().buffer()->address() == output_tensor1_device.buffer()->address(), "Extra output tensors must have the same address");
+        }
+    }
+
     log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
     log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());
     log_info(tt::LogTest, "output_tensor0_device->address(): {} on device {}", output_tensor0_device.buffer()->address(), output_tensor_dest_device->id());
@@ -832,6 +850,15 @@ bool RunLocalTestWithMultiInputReaders(
             log_info(tt::LogTest, "Output check passed for output 1");
         } else {
             log_error(tt::LogTest, "Output check failed for output 1");
+        }
+
+        for (size_t c = 0; c < extra_output0_tensors.size(); c++) {
+            auto extra_out0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output0_tensors.at(c));
+            pass &= run_output_check(in0_tensor_data, extra_out0_tensor_data) == Correctness::Correct;
+        }
+        for (size_t c = 0; c < extra_output1_tensors.size(); c++) {
+            auto extra_out1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output1_tensors.at(c));
+            pass &= run_output_check(in1_tensor_data, extra_out1_tensor_data) == Correctness::Correct;
         }
     }
 
