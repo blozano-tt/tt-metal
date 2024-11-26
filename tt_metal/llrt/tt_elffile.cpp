@@ -243,9 +243,9 @@ void ElfFile::Impl::LoadImage() {
     }
 
     GetSegments().reserve(hdr.e_phnum);
-    bool haveText = false, haveStack = false;
-    for (auto const& phdr : GetPhdrs()) {
-        if (phdr.p_type == PT_RISCV_ATTRIBUTES) {
+    bool haveStack = false;
+    for (auto const &phdr : GetPhdrs()) {
+        if (phdr.p_type == PT_RISCV_ATTRIBUTES)
             // TODO: verify Arch is ok?
             continue;
         }
@@ -280,15 +280,10 @@ void ElfFile::Impl::LoadImage() {
         }
 
         auto contents = GetContents(phdr);
-        // We require the entry point to be the start of the text segment,
-        // so use a simple comparison -- if the entry point is elsewhere
-        // we'll complain about lack of text segment.
-        if (hdr.e_entry == phdr.p_vaddr) {
-            haveText = true;
-            if (!GetSegments().empty()) {
-                TT_THROW("{}: first loadable segment is not text", path_);
-            }
-        }
+        // We require the first segment to be text, and that the entry
+        // point is the start of that segment.
+        if (GetSegments().empty() && hdr.e_entry != phdr.p_vaddr)
+            TT_THROW("{}: first loadable segment is not text", path_);
 
         // This word-size rounding up means the span can occupy some bytes
         // outside the range of the original span, but those bytes will
@@ -297,9 +292,6 @@ void ElfFile::Impl::LoadImage() {
         offset_t mem_size = (phdr.p_memsz + sizeof(word_t) - 1) / sizeof(word_t);
         GetSegments().emplace_back(
             std::span(reinterpret_cast<word_t const*>(contents.data()), file_size), phdr.p_vaddr, mem_size - file_size);
-    }
-    if (!haveText) {
-        TT_THROW("{}: cannot find text segment", path_);
     }
 
     // Check sections
