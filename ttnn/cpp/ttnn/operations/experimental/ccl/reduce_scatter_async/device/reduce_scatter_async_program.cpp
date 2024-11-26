@@ -15,6 +15,7 @@
 #include "tt_metal/host_api.hpp"
 #include "ttnn/operation.hpp"
 
+#include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_command.hpp"
 // For reduction op
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_host_types.hpp"
@@ -208,16 +209,16 @@ auto compute_evenly_split_sizes(size_t size, size_t num_slices) {
 
 //
 // Assumed that the tensor_slice shape is in terms of pages, not elements
-std::vector<CclCommandTensor> compute_page_aligned_slices(
+std::vector<ttnn::ccl::v2::TensorSlice> compute_page_aligned_slices(
     size_t const num_slices, const Tensor& input_tensor, size_t split_dim) {
-    std::vector<CclCommandTensor> tensor_slices;
+    std::vector<ttnn::ccl::v2::TensorSlice> tensor_slices;
 
     auto const& input_tensor_shape = input_tensor.get_shape();
     tensor_slices.reserve(num_slices);
 
     // split the input tensor, by shape, into pieces
-    CclCommandTensor reference_tensor = {
-        from_tensor_shape(input_tensor_shape), from_tensor_shape(input_tensor_shape), {0, 0, 0, 0}, {0, 0, 0, 0}, 0};
+    ttnn::ccl::v2::TensorSlice reference_tensor = {
+        from_tensor_shape(input_tensor_shape), from_tensor_shape(input_tensor_shape), {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
     auto to_cmd_tensor = [&reference_tensor, split_dim](std::pair<size_t, size_t> size_offset) {
         auto cmd_tensor = reference_tensor;
         cmd_tensor.tensor_slice_shape[split_dim] = size_offset.first;
@@ -235,8 +236,8 @@ std::vector<CclCommandTensor> compute_page_aligned_slices(
 
 //
 // Assumed that the tensor_slice shape is in terms of pages, not elements
-std::vector<CclCommandTensor> split_tensor_slice_amongs_workers_wrapped_page_aligned(CclCommandTensor const& tensor_slice, size_t num_workers) {
-    std::vector<CclCommandTensor> worker_slices;
+std::vector<ttnn::ccl::v2::TensorSlice> split_tensor_slice_amongs_workers_wrapped_page_aligned(ttnn::ccl::v2::TensorSlice const& tensor_slice, size_t num_workers) {
+    std::vector<ttnn::ccl::v2::TensorSlice> worker_slices;
     worker_slices.reserve(num_workers);
 
     const size_t num_pages = tensor_slice.tensor_slice_shape.volume();
@@ -259,18 +260,17 @@ std::vector<CclCommandTensor> split_tensor_slice_amongs_workers_wrapped_page_ali
 
 
 // TODO: promote to common
-std::vector<CclCommandTensor> generate_tensor_slices(
+std::vector<ttnn::ccl::v2::TensorSlice> generate_tensor_slices(
     const size_t num_slices, const Tensor& tensor, size_t split_dim) {
     return compute_page_aligned_slices(num_slices, tensor, split_dim);
 }
 
 // Outer vector = per worker command stream, inner vector = commands
-std::vector<std::vector<CclCommandTensor>> generate_worker_slices(
-    const size_t num_slices, size_t num_workers, const Tensor& input_tensor, size_t split_dim) {
+std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> generate_worker_slices(
+    size_t num_workers, size_t split_dim, std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices) {
     // not split up across workers yet
-    const auto tensor_slices = compute_page_aligned_slices(num_slices, input_tensor, split_dim);
 
-    auto worker_slices_streams = std::vector<std::vector<CclCommandTensor>>();
+    auto worker_slices_streams = std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>();
     for (auto const& tensor_slice : tensor_slices) {
         auto const worker_slices = split_tensor_slice_amongs_workers_wrapped_page_aligned(tensor_slice, num_workers);
         TT_FATAL(worker_slices.size() == num_workers, "Expected {} worker slices for tensor slice but got {}", num_workers, worker_slices.size());
@@ -283,14 +283,14 @@ std::vector<std::vector<CclCommandTensor>> generate_worker_slices(
 }
 
 // Splits into forward and backward direction commands
-std::tuple<std::vector<std::vector<CclCommandTensor>>, std::vector<std::vector<CclCommandTensor>>> split_commands_by_direction(
-    std::vector<std::vector<CclCommandTensor>> const& worker_slices, LineTopology const& topology) {
+std::tuple<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>> split_worker_slices_by_direction(
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& worker_slices, LineTopology const& topology) {
     size_t const num_slices_forward = topology.line_size() - 1;
     size_t const num_slices_backward = topology.line_size() - num_slices_forward;
 
-    std::vector<std::vector<CclCommandTensor>> forward_direction_commands;
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> forward_direction_commands;
     forward_direction_commands.reserve(num_slices_forward);
-    std::vector<std::vector<CclCommandTensor>> backward_direction_commands;
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> backward_direction_commands;
     backward_direction_commands.reserve(num_slices_backward);
 
     // first num_slices_forward slices are forward, rest are backward
@@ -298,6 +298,24 @@ std::tuple<std::vector<std::vector<CclCommandTensor>>, std::vector<std::vector<C
     std::ranges::copy(worker_slices.begin() + num_slices_forward, worker_slices.end(), std::back_inserter(backward_direction_commands));
 
     return {forward_direction_commands, backward_direction_commands};
+}
+
+// Splits into forward and backward direction commands
+std::tuple<std::vector<ttnn::ccl::v2::TensorSlice>, std::vector<ttnn::ccl::v2::TensorSlice>> split_tensor_slices_by_direction(
+    std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices, LineTopology const& topology) {
+    size_t const num_slices_forward = topology.line_size() - 1;
+    size_t const num_slices_backward = topology.line_size() - num_slices_forward;
+
+    std::vector<ttnn::ccl::v2::TensorSlice> forward_direction_slices;
+    forward_direction_slices.reserve(num_slices_forward);
+    std::vector<ttnn::ccl::v2::TensorSlice> backward_direction_slices;
+    backward_direction_slices.reserve(num_slices_backward);
+
+    // first num_slices_forward slices are forward, rest are backward
+    std::ranges::copy(tensor_slices.begin(), tensor_slices.begin() + num_slices_forward, std::back_inserter(forward_direction_slices));
+    std::ranges::copy(tensor_slices.begin() + num_slices_forward, tensor_slices.end(), std::back_inserter(backward_direction_slices));
+
+    return {forward_direction_slices, backward_direction_slices};
 }
 
 /*
@@ -419,17 +437,52 @@ size_t get_page_size(const Tensor& tensor) {
     }
 }
 
+
+// Move to a common place that tracks all this info per worker
+struct WorkerTensorSlices {
+    // first index == worker index, second index == slice index
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> forward_direction_slices;
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> backward_direction_slices;
+};
+
+WorkerTensorSlices generate_worker_tensor_slices(
+    Tensor const& tensor,
+
+    LineTopology const& topology_config,
+    size_t num_workers,
+    size_t dim
+) {
+    size_t const num_slices = topology_config.line_size();
+
+    const auto tensor_slices = generate_tensor_slices(num_slices, tensor, dim);
+    auto const [forward_direction_tensor_slices, backward_direction_tensor_slices] = split_tensor_slices_by_direction(tensor_slices, topology_config);
+    return WorkerTensorSlices{
+        generate_worker_slices(num_workers, dim, forward_direction_tensor_slices),
+        generate_worker_slices(num_workers, dim, backward_direction_tensor_slices)
+    };
+}
+
 void generate_reader_kernel_ccl_commands(
-    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor0_command_sequence,
+    Tensor const& input_tensor0,
+    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor0_command_sequence_out,
+    bool in_tensor0_is_async,
 
-    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor1_command_sequence,
+    Tensor const& input_tensor1_from_remote,
+    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor1_command_sequence_out,
+    bool in_tensor1_is_async,
 
-    const size_t page_size,
-    const size_t fabric_buffer_size_pages,
+    LineTopology const& topology_config,
+    size_t num_workers,
+    size_t dim,
     const CoreRangeSet &worker_core_range)
 {
+    auto const worker_tensor0_slices = generate_worker_tensor_slices(input_tensor0, topology_config, num_workers, dim);
+    auto const worker_tensor1_slices = generate_worker_tensor_slices(input_tensor1_from_remote, topology_config, num_workers, dim);
 
-)
+
+
+
+}
 
 operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric (
     Program &program,
@@ -490,10 +543,10 @@ operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric 
     auto const remote_output_tensor_worker_slices = generate_worker_slices(topology_config.line_size(), num_links, remote_output_tensor, dim);
     auto const input_from_remote_tensor_worker_slices = generate_worker_slices(topology_config.line_size(), num_links, input_tensor_from_remote, dim);
 
-    auto const [input_tensor_forward_direction_command_slices_per_worker, input_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(local_input_tensor_worker_slices, topology_config);
-    auto const [from_remote_input_tensor_forward_direction_command_slices_per_worker, from_remote_input_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(input_from_remote_tensor_worker_slices, topology_config);
-    auto const [local_output_tensor_forward_direction_command_slices_per_worker, local_output_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(local_output_tensor_worker_slices, topology_config);
-    auto const [remote_output_tensor_forward_direction_command_slices_per_worker, remote_output_tensor_backward_direction_command_slices_per_worker] = split_commands_by_direction(remote_output_tensor_worker_slices, topology_config);
+    auto const [input_tensor_forward_direction_command_slices_per_worker, input_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(local_input_tensor_worker_slices, topology_config);
+    auto const [from_remote_input_tensor_forward_direction_command_slices_per_worker, from_remote_input_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(input_from_remote_tensor_worker_slices, topology_config);
+    auto const [local_output_tensor_forward_direction_command_slices_per_worker, local_output_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(local_output_tensor_worker_slices, topology_config);
+    auto const [remote_output_tensor_forward_direction_command_slices_per_worker, remote_output_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(remote_output_tensor_worker_slices, topology_config);
     // TODO: Populate the command sequences for each reader/writer kernel
     TT_FATAL(worker_cores.size() % 2 == 0, "Internal error: Reduce scatter worker cores must be an even count for line topology");
     const size_t num_workers_per_direction = worker_cores.size() / 2;
