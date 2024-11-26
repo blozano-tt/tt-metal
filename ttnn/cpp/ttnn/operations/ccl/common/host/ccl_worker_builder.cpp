@@ -284,10 +284,12 @@ size_t generate_ccl_tensor_slice_command_args(
     std::vector<uint32_t>& args_out) {
     // Copy the header
     std::size_t num_command_args_added = 0;
+    auto const args_index_old = args_out.size();
     if (!last_tensor_slice.has_value()) {
         const std::size_t args_index_old = args_out.size();
         // push back Command Header
         // push back arg 0 header
+        log_trace(tt::LogOp, "Generating full tensor spec command args");
         add_ccl_command_arg_to_runtime_args<ttnn::ccl::cmd::CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>(current_tensor_slice, args_out);
         const size_t args_index_new = args_out.size();
         // We can reused cached values for the first slice
@@ -327,6 +329,8 @@ size_t generate_ccl_tensor_slice_command_args(
             num_command_args_added++;
         }
     }
+
+    log_trace(tt::LogOp, "\t{} rt_args added, {} cmd args added", args_out.size() - args_index_old, num_command_args_added);
 
     return num_command_args_added;
 }
@@ -371,13 +375,7 @@ size_t generate_ccl_atomic_inc_command_args(
     // auto num_words_for_args = ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words();
     log_trace(tt::LogOp, "Emitting header only for for atomic_inc field. header.code={}, .inline_val0={}, .inline_val1={}",
         static_cast<int>(hdr.code), hdr.inline_value0, hdr.inline_value1);
-    // log_trace(tt::LogOp, "Emitting {} args for atomic_inc field", num_words_for_args);
-    // static_assert(ttnn::ccl::cmd::CclCommandArg<arg_code>::size_in_words() == 2);
 
-    // ttnn::ccl::cmd::CclCommandArg<arg_code>::pack_to(
-    //     &args_out[args_out.size() - num_words_for_args],
-    //     atomic_inc_args
-    // );
     return 1;
 }
 
@@ -428,6 +426,7 @@ size_t generate_ccl_address_info_command_args(
     if (requires_args_to_be_generated(last_addr_type, current_addr_type_args)) {
         const size_t header_index = args_out.size();
         args_out.push_back(0);
+        num_ccl_command_args_added++;
         ttnn::ccl::cmd::CclCommandArgHeader header;
         header.code = ttnn::ccl::cmd::CclCommandArgCode::SET_ADDRESS_INFO;
         if (std::holds_alternative<ttnn::ccl::cmd::CclCommandAddrAbsoluteAddress>(current_addr_type_args.second)) {
@@ -471,7 +470,6 @@ size_t generate_ccl_address_info_command_args(
         log_trace(tt::LogOp, "\theader.code={}, .inline_val0={}, .inline_val1={}, .inline_val2={}",
             static_cast<int>(header.code), header.inline_value0, header.inline_value1, header.inline_value2);
         args_out[header_index] = header.to_uint32();
-        num_ccl_command_args_added++;
     }
 
     return num_ccl_command_args_added;
@@ -635,7 +633,6 @@ void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclH
                 command.fabric_transfer_args,
                 num_ccl_command_args_added,
             }));
-        log_trace(tt::LogOp, "Emitting command_header at index {}. code={}", command_header_rt_arg_index, command.command_code);
 
         const size_t new_rt_args_start_index = rt_args_out.size();
         std::stringstream ss; ss << "ccl_send command " << i << " has " << new_rt_args_start_index - old_rt_args_start_index << " args:\n";
@@ -664,8 +661,6 @@ void generate_ccl_read_to_cb_slice_sequence_commands(std::vector<v2::TensorSlice
 void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSlice> const& slices, std::vector<uint32_t>& args_out, ttnn::ccl::cmd::CclCommandDestArgs const& dest_args) {
     generate_ccl_slice_sequence_commands(slices, ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR, args_out, dest_args);
 }
-
-
 
 
 KernelHandle generate_multi_command_stream_kernel_ct_args(
