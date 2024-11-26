@@ -44,7 +44,7 @@ auto build_from_args<Shape4D<uint32_t>>(std::size_t &rt_arg_idx) -> Shape4D<uint
 
 namespace cmd {
 
-void update_command_tensor(std::size_t &arg_idx, CclCommandTensor &cmd_tensor) {
+CclCommandHeader update_command_tensor(std::size_t &arg_idx, CclCommandTensor &cmd_tensor) {
     auto cmd = CclCommandHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
     #ifdef DEBUG_PRINT_ENABLED
     DPRINT << "CMD (code=" << (uint32_t)cmd.code << ", arg_count=" << (uint32_t)cmd.arg_count << ")\n";
@@ -105,6 +105,7 @@ void update_command_tensor(std::size_t &arg_idx, CclCommandTensor &cmd_tensor) {
         };
     }
 
+    return cmd;
 }
 
 } // namespace cmd
