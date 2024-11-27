@@ -846,6 +846,8 @@ static void adjust_conv_op_config_for_auto_shard(
     uint32_t output_width,
     uint32_t weights_width,
     uint32_t input_width,
+    uint32_t kernel_height,
+    uint32_t kernel_width,
     const CoreCoord& compute_grid_size,
     Conv2dConfig& conv_config,
     Layout input_tensor_layout) {
@@ -876,6 +878,25 @@ static void adjust_conv_op_config_for_auto_shard(
         // Set act_block_h_override to min value to
         // be conservative with L1 memory usage.
         conv_config.act_block_h_override = constants::TILE_HEIGHT;
+    }
+
+    if (conv_config.act_block_w_div == 1 && conv_config.shard_layout == TensorMemoryLayout::WIDTH_SHARDED) {
+        uint32_t width_sharded_num_cores = determine_parallel_config(
+                                               TensorMemoryLayout::WIDTH_SHARDED,
+                                               batch_size,
+                                               in_channels,
+                                               output_height,
+                                               output_width,
+                                               out_channels,
+                                               compute_grid_size,
+                                               shard_orientation,
+                                               !is_mm_conv)
+                                               .grid.num_cores();
+        // Set act_block_w_div to min value to
+        // be conservative with L1 memory usage.
+        // act_block_w_div == 1 is currently the default value.
+        conv_config.act_block_w_div =
+            tt::div_up(in_channels * kernel_height * kernel_width, width_sharded_num_cores * constants::TILE_WIDTH);
     }
 }
 
@@ -916,6 +937,8 @@ Result conv2d(
             output_width,
             weight_tensor.get_shape()[3],
             input_width,
+            kernel_size[0],
+            kernel_size[1],
             compute_grid_size,
             conv_config,
             input_tensor.layout());
