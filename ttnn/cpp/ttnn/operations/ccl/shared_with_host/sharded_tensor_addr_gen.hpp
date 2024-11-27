@@ -190,7 +190,7 @@ struct WidthShardedAddressGenerator {
     uint16_t page_size;
 
    public:
-    constexpr WidthShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint32_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), page_size(page_size), bank_base_address(base_address) {}
+    constexpr WidthShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint16_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), bank_base_address(base_address), page_size(page_size) {}
 
     /*
      * This function is an alternative API that allows the caller to implement a more efficient traversal/iteration of their tensor
@@ -243,7 +243,7 @@ struct WidthShardedAddressGenerator {
         noc_grid_index_t noc_x = worker_to_noc_lookup.get_noc_x_from_worker_x(worker_x_logical);
         noc_grid_index_t noc_y = worker_to_noc_lookup.get_noc_y_from_worker_y(worker_y_logical);
 
-        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, tensor_shard_spec.get_pages_per_shard_x() - page_in_shard_x};
+        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, static_cast<uint16_t>(tensor_shard_spec.get_pages_per_shard_x() - page_in_shard_x)};
     }
 
     /*
@@ -319,7 +319,7 @@ struct HeightShardedAddressGenerator {
     uint16_t page_size;
 
    public:
-    constexpr HeightShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint32_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), page_size(page_size), bank_base_address(base_address) {}
+    constexpr HeightShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint32_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), bank_base_address(base_address), page_size(page_size) {}
 
     /*
      * This function is an alternative API that allows the caller to implement a more efficient traversal/iteration of their tensor
@@ -367,7 +367,7 @@ struct HeightShardedAddressGenerator {
         noc_grid_index_t noc_x = worker_to_noc_lookup.get_noc_x_from_worker_x(worker_x_logical);
         noc_grid_index_t noc_y = worker_to_noc_lookup.get_noc_y_from_worker_y(worker_y_logical);
 
-        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, 1};//tensor_shard_spec.get_pages_per_shard_x() - page_in_shard_x};
+        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, static_cast<uint16_t>(1)};//tensor_shard_spec.get_pages_per_shard_x() - page_in_shard_x};
     }
 
     /*
@@ -444,7 +444,7 @@ struct BlockShardedAddressGenerator {
     uint16_t page_size;
 
    public:
-    constexpr BlockShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint32_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), page_size(page_size), bank_base_address(base_address) {}
+    constexpr BlockShardedAddressGenerator(worker_to_noc_lookup_t lookup, DEVICE_SHARD_SPEC_T const& tensor_shard_spec, uint32_t page_size, uint32_t base_address) : worker_to_noc_lookup(lookup), tensor_shard_spec(tensor_shard_spec), bank_base_address(base_address), page_size(page_size) {}
 
     /*
      * This function is an alternative API that allows the caller to implement a more efficient traversal/iteration of their tensor
@@ -499,7 +499,7 @@ struct BlockShardedAddressGenerator {
         noc_grid_index_t noc_x = worker_to_noc_lookup.get_noc_x_from_worker_x(worker_x_logical);
         noc_grid_index_t noc_y = worker_to_noc_lookup.get_noc_y_from_worker_y(worker_y_logical);
 
-        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, tensor_shard_spec.get_pages_per_shard_x() - page_offset_in_shard_x};
+        return test_shard_location_with_contig_t{device_core_location_t{noc_y, noc_x}, page_offset_in_shard, static_cast<uint16_t>(tensor_shard_spec.get_pages_per_shard_x() - page_offset_in_shard_x)};
     }
 
     /*

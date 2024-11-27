@@ -749,12 +749,12 @@ bool RunLocalTestWithMultiInputReaders(
     TT_ASSERT(input_tensor0.get_logical_shape()[-2] != 1);
     auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
     auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
-    TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
     auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
     auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
     std::vector<Tensor> extra_output0_tensors;
     std::vector<Tensor> extra_output1_tensors;
     if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
+        TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
         for (size_t c = 1; c < std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction; c++) {
             log_info(tt::LogTest, "Device[{}] ID: {}", c, devices.at(c)->id());
             if (c == output_tensor_dest_device_index) {
