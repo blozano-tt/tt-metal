@@ -452,15 +452,14 @@ enum class CclCommandCode : uint8_t {
     // value, wrap, dest_type, dest_addr_info
     ATOMIC_INC = 4,
 
-    RAW_INLINE_READ_BYTES = 5,
-    RAW_INLINE_WRITE_BYTES = 6,
+    RAW_INLINE_WRITE_BYTES = 5,
 
     // Behaviour reading/writing to CBs still a little unclear
     // This mode isn't actually supported yet
-    RAW_READ_BYTES = 7,
-    RAW_WRITE_BYTES = 8,
+    RAW_READ_BYTES = 6,
+    RAW_WRITE_BYTES = 7,
 
-    INVALID = 9
+    INVALID = 8
 };
 
 

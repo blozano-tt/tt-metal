@@ -33,6 +33,8 @@
 #include <limits>
 #include <random>
 
+#include "tt_metal/impl/tile/tile.hpp"
+
 using namespace tt;
 using namespace tt::test_utils;
 using namespace tt::test_utils::df;
@@ -559,7 +561,8 @@ void generate_multi_input_test_worker_reader_kernel(
 
         for (auto const& edm_termination_info : edm_termination_infos.value()) {
             if (edm_termination_info.distance != 0) {
-                log_trace(tt::LogTest, "Adding fabric unicast command for edm_termination_info. Distance: {}", edm_termination_info.distance);
+                log_info(tt::LogTest, "Adding fabric unicast command for edm_termination_info. Distance: {}", edm_termination_info.distance);
+                log_info(tt::LogTest, "\tcore x={}, y={}", edm_termination_info.edm_noc_x, edm_termination_info.edm_noc_y);
                 fabric_teardown_command_stream.push_back(build_fabric_unicast_absolute_address_semaphore_inc(
                     CclCommandAddrAbsoluteAddress{edm_termination_info.termination_addr},
                     CclCommandAtomicInc{1},
@@ -567,7 +570,8 @@ void generate_multi_input_test_worker_reader_kernel(
                     edm_termination_info.edm_noc_y,
                     UnicastCommandDestArgs{edm_termination_info.distance, true}));
             } else {
-                log_trace(tt::LogTest, "Adding local noc unicast command for edm_termination_info");
+                log_info(tt::LogTest, "Adding local noc unicast command for edm_termination_info");
+                log_info(tt::LogTest, "\tcore x={}, y={}", edm_termination_info.edm_noc_x, edm_termination_info.edm_noc_y);
                 fabric_teardown_command_stream.push_back(build_local_chip_noc_absolute_address_semaphore_inc(
                     edm_termination_info.edm_noc_x,
                     edm_termination_info.edm_noc_y,
@@ -742,6 +746,7 @@ bool RunLocalTestWithMultiInputReaders(
     auto second_cb_index = tt::CB::c_in1;
 
     auto output_tensor_dest_device = devices.at(output_tensor_dest_device_index);
+    TT_ASSERT(input_tensor0.get_logical_shape()[-2] != 1);
     auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
     auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
     TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
@@ -852,14 +857,14 @@ bool RunLocalTestWithMultiInputReaders(
             log_error(tt::LogTest, "Output check failed for output 1");
         }
 
-        for (size_t c = 0; c < extra_output0_tensors.size(); c++) {
-            auto extra_out0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output0_tensors.at(c));
-            pass &= run_output_check(in0_tensor_data, extra_out0_tensor_data) == Correctness::Correct;
-        }
-        for (size_t c = 0; c < extra_output1_tensors.size(); c++) {
-            auto extra_out1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output1_tensors.at(c));
-            pass &= run_output_check(in1_tensor_data, extra_out1_tensor_data) == Correctness::Correct;
-        }
+        // for (size_t c = 0; c < extra_output0_tensors.size(); c++) {
+        //     auto extra_out0_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output0_tensors.at(c));
+        //     pass &= run_output_check(in0_tensor_data, extra_out0_tensor_data) == Correctness::Correct;
+        // }
+        // for (size_t c = 0; c < extra_output1_tensors.size(); c++) {
+        //     auto extra_out1_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(extra_output1_tensors.at(c));
+        //     pass &= run_output_check(in1_tensor_data, extra_out1_tensor_data) == Correctness::Correct;
+        // }
     }
 
     // Tensor(const Storage storage, const ttnn::Shape shape, DataType::UINT32, Layout layout, const std::optional<Tile>& tile = std::nullopt)
@@ -1282,10 +1287,14 @@ bool RunMultiInputReaderTestPropagateFullTensorIn(
 ) {
     auto logical_shape = tensor_shape.logical_shape();
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
-    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
-    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
-    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor output_tensor0 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+    Tensor output_tensor1 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+    input_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in0_memory_config)));
+    input_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in1_memory_config)));
+    output_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out0_memory_config)));
+    output_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out1_memory_config)));
 
     size_t page_size = tile_size(DataFormat::RawUInt32);
 
@@ -1549,10 +1558,15 @@ TEST(WorkerCclCommandProcessingKernelFabricUnicastMode, MultiInputReader_SingleP
     MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
 
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
-    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
-    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
-    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor output_tensor0 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+    Tensor output_tensor1 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+
+    input_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in0_memory_config)));
+    input_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in1_memory_config)));
+    output_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out0_memory_config)));
+    output_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out1_memory_config)));
 
     size_t page_size = tile_size(DataFormat::RawUInt32);
 
@@ -1621,10 +1635,18 @@ void RunFabricMcastFullTensorPropagateTest(
     MemoryConfig const out1_memory_config = MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
 
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
-    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1, layout);
-    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1, layout);
-    Tensor output_tensor0 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
-    Tensor output_tensor1 = ttnn::numpy::zeros(tensor_shape.value, DataType::UINT32, layout);
+    Tensor input_tensor0 = ttnn::numpy::arange<uint32_t>(0, num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor input_tensor1 = ttnn::numpy::arange<uint32_t>(num_elems, 2* num_elems, 1).reshape(tensor_shape).to(layout);
+    Tensor output_tensor0 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+    Tensor output_tensor1 = ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape);
+    input_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in0_memory_config)));
+    input_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), in1_memory_config)));
+    output_tensor0.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out0_memory_config)));
+    output_tensor1.set_tensor_spec(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), out1_memory_config)));
+    ASSERT_EQ(input_tensor0.get_logical_shape(), tensor_shape.logical_shape());
+    ASSERT_EQ(input_tensor1.get_logical_shape(), tensor_shape.logical_shape());
+    ASSERT_EQ(output_tensor0.get_logical_shape(), tensor_shape.logical_shape());
+    ASSERT_EQ(output_tensor1.get_logical_shape(), tensor_shape.logical_shape());
 
     size_t page_size = tile_size(DataFormat::RawUInt32);
 

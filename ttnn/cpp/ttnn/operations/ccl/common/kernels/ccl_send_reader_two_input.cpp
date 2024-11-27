@@ -423,7 +423,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.tensor_shape);
                 #ifdef DEBUG_PRINT_ENABLED
                 // DPRINT << "Updating tensor shape: (w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << ")\n";
-                DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor shape\n";
+                // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor shape\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SHAPE_IN_PAGES>::size_in_words();
                 break;
@@ -431,7 +431,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.tensor_slice_shape);
                 #ifdef DEBUG_PRINT_ENABLED
                 // DPRINT << "Updating tensor slice shape: (w=" << (uint32_t)cmd_tensor.tensor_slice_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_slice_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_slice_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_slice_shape.x << ")\n";
-                DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor slice shape\n";
+                // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor slice shape\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_SHAPE_IN_PAGES>::size_in_words();
                 break;
@@ -440,7 +440,7 @@ void update_ccl_command(
                     reinterpret_cast<volatile uint32_t *>(get_arg_addr(arg_idx)), cmd_tensor.tensor_slice_offset);
                 #ifdef DEBUG_PRINT_ENABLED
                 // DPRINT << "Updating tensor slice offset: (w=" << (uint32_t)cmd_tensor.tensor_slice_offset.w << ", z=" << (uint32_t)cmd_tensor.tensor_slice_offset.z << ", y=" << (uint32_t)cmd_tensor.tensor_slice_offset.y << ", x=" << (uint32_t)cmd_tensor.tensor_slice_offset.x << ")\n";
-                DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor slice offset\n";
+                // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update tensor slice offset\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_TENSOR_SLICE_OFFSET_IN_PAGES>::size_in_words();
                 break;
@@ -448,7 +448,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.worker_start_offset_in_slice);
                 #ifdef DEBUG_PRINT_ENABLED
                 // DPRINT << "Updating worker start offset in slice: (w=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.w << ", z=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.z << ", y=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.y << ", x=" << (uint32_t)cmd_tensor.worker_start_offset_in_slice.x << ")\n";
-                DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update worker start offset in slice\n";
+                // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update worker start offset in slice\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_WORKER_START_OFFSET_IN_SLICE_IN_PAGES>::size_in_words();
                 break;
@@ -456,7 +456,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.worker_pages_per_slice);
                 #ifdef DEBUG_PRINT_ENABLED
                 // DPRINT << "Updating worker pages per slice: " << (uint32_t)cmd_tensor.worker_pages_per_slice << "\n";
-                DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update worker pages per slice\n";
+                // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update worker pages per slice\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::size_in_words();
                 break;
@@ -464,7 +464,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor);
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::size_in_words();
                 #ifdef DEBUG_PRINT_ENABLED
-                DPRINT << "Updating full tensor slice spec: (tensor_shape: w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << "). " << (uint32_t)(arg_idx - arg_idx_old) << " args consumed\n";
+                // DPRINT << "Updating full tensor slice spec: (tensor_shape: w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << "). " << (uint32_t)(arg_idx - arg_idx_old) << " args consumed\n";
                 #endif
                 break;
 
@@ -680,8 +680,8 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
     const size_t payload_size_bytes = static_cast<size_t>(contig_pages_advanced) * cmd_ctx.page_size;
     const auto [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
     const size_t payload_l1_address = l1_read_addr + sizeof(tt::fabric::PacketHeader);
-    // Note the local chip dest address will be `noc_index` based if we are using `get_noc_addr_and_contiguous_pages` to generate it
-    noc_async_write(payload_l1_address, noc0_dest_noc_addr, payload_size_bytes);
+    // Note that `noc0_dest_noc_addr` is 0 based, so we need to regenerate the address for this kernel's `noc_index`
+    noc_async_write(payload_l1_address, get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr), payload_size_bytes);
     //
     // TODO: MAKE SURE `dest_noc_xy` is noc0 based
     size_t packet_send_size_bytes = payload_size_bytes + sizeof(tt::fabric::PacketHeader);
