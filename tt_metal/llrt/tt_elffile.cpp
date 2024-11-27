@@ -112,8 +112,7 @@ private:
         // advantage of the (a) fact that sections cannot straddle
         // segment boundaries -- they're either wholey inside or
         // wholey outside, and (b) unsigned arithmetic.
-        return shdr.sh_flags & SHF_ALLOC && shdr.sh_addr + shdr.sh_size - segment.address <=
-                                                (segment.contents.size() + segment.bss) * sizeof(word_t);
+        return shdr.sh_flags & SHF_ALLOC && shdr.sh_addr + shdr.sh_size - segment.address <= segment.membytes;
     }
     [[nodiscard]] bool IsInSegment(unsigned _ix, Elf32_Shdr const& shdr) const {
         return IsInSegment(GetSegments()[_ix], shdr);
@@ -248,14 +247,13 @@ void ElfFile::Impl::LoadImage() {
         if (phdr.p_type == PT_RISCV_ATTRIBUTES)
             // TODO: verify Arch is ok?
             continue;
-        }
-        if (phdr.p_type == PT_GNU_STACK) {
+
+        if (phdr.p_type == PT_GNU_STACK)
             haveStack = true;
-        } else if (phdr.p_type != PT_LOAD) {
+        else if (phdr.p_type != PT_LOAD)
             continue;
-        } else if (haveStack) {
+        else if (haveStack)
             TT_THROW("{}: loadable segments after stack segment", path_);
-        }
 
         log_debug(
             tt::LogLLRuntime,
@@ -268,12 +266,13 @@ void ElfFile::Impl::LoadImage() {
             phdr.p_offset);
 
         // Require loadable segments to be nicely aligned
-        if ((phdr.p_offset | phdr.p_vaddr) & (sizeof(word_t) - 1)) {
+        if ((phdr.p_offset | phdr.p_vaddr | phdr.p_paddr) & (sizeof(word_t) - 1)) {
             TT_THROW(
-                "{}: loadable segment {} is misaligned, [{},+{}/{})@{}",
+                "{}: loadable segment {} is misaligned, [{}({}),+{}/{})@{}",
                 path_,
                 unsigned(GetSegments().size()),
                 phdr.p_vaddr,
+                phdr.p_paddr,
                 phdr.p_filesz,
                 phdr.p_memsz,
                 phdr.p_offset);
@@ -288,10 +287,11 @@ void ElfFile::Impl::LoadImage() {
         // This word-size rounding up means the span can occupy some bytes
         // outside the range of the original span, but those bytes will
         // still be inside the span covering the whole file, so that's ok.
-        offset_t file_size = (phdr.p_filesz + sizeof(word_t) - 1) / sizeof(word_t);
-        offset_t mem_size = (phdr.p_memsz + sizeof(word_t) - 1) / sizeof(word_t);
+        offset_t file_words = (phdr.p_filesz + sizeof(word_t) - 1) / sizeof(word_t);
+        offset_t mem_bytes = (phdr.p_memsz + sizeof(word_t) - 1) & ~(sizeof(word_t) - 1);
         GetSegments().emplace_back(
-            std::span(reinterpret_cast<word_t const*>(contents.data()), file_size), phdr.p_vaddr, mem_size - file_size);
+            std::span(reinterpret_cast<word_t const*>(contents.data()), file_words), phdr.p_vaddr, phdr.p_paddr,
+            mem_bytes);
     }
 
     // Check sections
@@ -542,22 +542,27 @@ void ElfFile::Impl::XIPify() {
 
             unsigned kind = PCREL;
             switch (type) {
-                // Abs relocs to text will need fixing up
                 case R_RISCV_LO12_I:
                 case R_RISCV_LO12_S:
-                    if (!is_to_text) {
-                        break;
-                    }
                     kind = ABS;
                     [[fallthrough]];
 
-                // PCrel relocs not to text will need fixing up. At
-                // this point we don't know the symbol from the LO12
-                // relocs, as that points at the hi20 reloc.
                 case R_RISCV_PCREL_LO12_I:
-                case R_RISCV_PCREL_LO12_S: lo[kind].push_back(&reloc); break;
+                case R_RISCV_PCREL_LO12_S:
+                    if (kind == ABS && !is_to_text)
+                        // Abs relocs not to text do not need to be translated.
+                        break;
 
-                case R_RISCV_HI20: kind = ABS; [[fallthrough]];
+                    // PCrel relocs to text will not need translation,
+                    // but at this point we don't know the symbol as
+                    // these relocs point to the hi20 reloc.  Record
+                    // them all and filter later.
+                    lo[kind].push_back(&reloc);
+                    break;
+
+                case R_RISCV_HI20:
+                    kind = ABS;
+                    [[fallthrough]];
 
                 case R_RISCV_PCREL_HI20:
                     if (is_to_text && !is_from_text) {
@@ -565,9 +570,10 @@ void ElfFile::Impl::XIPify() {
                             "{}: segment-crossing {} relocation found at {}", path_, r_names[kind][0], reloc.r_offset);
                     }
 
-                    if (!is_to_text && kind == ABS) {
+                    if (kind == ABS && !is_to_text)
+                        // Abs relocs not to text do not need to be translated.
                         break;
-                    }
+
                     composed[kind].emplace(reloc.r_offset, ComposedReloc(&reloc));
                     break;
 
@@ -660,9 +666,9 @@ void ElfFile::Impl::XIPify() {
                 unsigned sym_ix = ELF32_R_SYM(hi_reloc->r_info);
                 auto const& symbol = symbols[sym_ix];
                 bool is_to_text = IsTextSymbol(symbol);
-                if (is_to_text == is_from_text) {
+                if (kind == PCREL && is_to_text == is_from_text)
+                    // intra-text PCREL is ok.
                     continue;
-                }
 
                 address_t value = symbol.st_value + hi_reloc->r_addend;
                 if (kind == ABS) {
