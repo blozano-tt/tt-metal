@@ -39,7 +39,7 @@ memory::memory(std::string const& path, Relocate relo_type) : memory() {
         total_size += segment.contents.size();
     };
     ElfFile::Segment* text = nullptr;//&elf.GetSegments()[0];
-    for (auto& segment : std::span(elf.GetSegments()).subspan(1)) {
+    for (auto& segment : std::span(elf.GetSegments()).subspan(0)) {
         if (false && text && segment.address > text->address) {
             emit_segment(*text);
             text = nullptr;
