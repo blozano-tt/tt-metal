@@ -38,9 +38,9 @@ memory::memory(std::string const& path, Relocate relo_type) : memory() {
         data_.insert(data_.end(), segment.contents.begin(), segment.contents.end());
         total_size += segment.contents.size();
     };
-    auto* text = &elf.GetSegments()[0];
+    ElfFile::Segment* text = nullptr;//&elf.GetSegments()[0];
     for (auto& segment : std::span(elf.GetSegments()).subspan(1)) {
-        if (text && segment.address > text->address) {
+        if (false && text && segment.address > text->address) {
             emit_segment(*text);
             text = nullptr;
         }
@@ -110,7 +110,7 @@ void memory::pack_data_into_text(std::uint64_t text_start, std::uint64_t data_st
     // Copy text spans.  May start after data span (ncrisc)
     for (const auto& span : this->link_spans_) {
         if (span.addr >= text_start && span.addr < text_end) {
-            TT_ASSERT(first_text);
+            if (first_text) abort();
             if (first_text) {
                 new_span.addr = span.addr;
                 first_text = false;
