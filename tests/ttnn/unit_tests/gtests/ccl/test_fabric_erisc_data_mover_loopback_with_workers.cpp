@@ -1452,6 +1452,60 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     );
     ASSERT_TRUE(pass);
 }
+TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Sharded3) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 8192};
+    auto logical_shape = tensor_shape.logical_shape();
+    size_t ncores_x = 8;
+    size_t ncores_y = 4;
+    auto mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{ncores_x - 1, ncores_y - 1}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (ncores_x * ncores_y)},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config,
+        mem_config,
+        mem_config,
+        mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
+    );
+    ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Sharded4) {
+    ttnn::Shape tensor_shape = {1, 1, 32, 1024};
+    auto logical_shape = tensor_shape.logical_shape();
+    size_t ncores_x = 8;
+    size_t ncores_y = 4;
+    auto mem_config = MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{ncores_x - 1, ncores_y - 1}}}},
+            {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (ncores_x * ncores_y)},
+            ShardOrientation::ROW_MAJOR,
+            false,
+            ShardMode::LOGICAL
+            )
+    );
+    auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
+        tensor_shape,
+        Layout::TILE,
+        mem_config,
+        mem_config,
+        mem_config,
+        mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
+    );
+    ASSERT_TRUE(pass);
+}
 
 TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Sharded_WithReshard0) {
     ttnn::Shape tensor_shape = {1, 1, 32, 128};
@@ -1537,7 +1591,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
 
 // Copying even slightly large tensors exposes issues in underlying tensor code
 // that isn't under test here
-TEST(WorkerCclCommandProcessingKernelLocalMode, DISABLED_MultiInputReader_MultiPage1) {
+TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage1) {
     ttnn::Shape tensor_shape = {1, 1, 256, 256}; // 16384 crashes... TBD
     auto pass = RunMultiInputReaderTestPropagateFullTensorIn(
         tensor_shape,
@@ -1766,6 +1820,16 @@ TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, DMultiInputReader_4Pag
 }
 TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4PageTile_ThreeHop) {
     ttnn::Shape tensor_shape = {1, 1, 64, 64}; // 16384 crashes... TBD
+    constexpr size_t distance_dest_device = 3;
+    constexpr size_t num_devices = 4;
+    RunFabricMcastFullTensorPropagateTest(
+        tensor_shape,
+        distance_dest_device,
+        num_devices
+    );
+}
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_lotsPageTile_ThreeHop) {
+    ttnn::Shape tensor_shape = {1, 1, 64, 16384};// crashes... TBD
     constexpr size_t distance_dest_device = 3;
     constexpr size_t num_devices = 4;
     RunFabricMcastFullTensorPropagateTest(
