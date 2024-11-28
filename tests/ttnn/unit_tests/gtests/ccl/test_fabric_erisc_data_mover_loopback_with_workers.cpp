@@ -741,6 +741,7 @@ bool RunLocalTestWithMultiInputReaders(
         line_fabric = ttnn::ccl::EdmLineFabricOpInterface(devices, program_ptrs, 1);
     } else {
         log_info(tt::LogTest, "No fabric enabled");
+        TT_ASSERT(std::holds_alternative<ttnn::ccl::cmd::DestTypeArgsNull>(dest_args), "Local command dest args expected");
     }
 
     std::size_t page_plus_header_size = page_size + sizeof(tt::fabric::PacketHeader);
@@ -750,25 +751,47 @@ bool RunLocalTestWithMultiInputReaders(
 
     auto output_tensor_dest_device = devices.at(output_tensor_dest_device_index);
     TT_ASSERT(input_tensor0.get_logical_shape()[-2] != 1);
-    auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
-    auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
-    auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
-    auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
+
+    bool is_fabric_mcast = std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args);
+    std::vector<Tensor> extra_input0_tensors;
+    std::vector<Tensor> extra_input1_tensors;
     std::vector<Tensor> extra_output0_tensors;
     std::vector<Tensor> extra_output1_tensors;
-    if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
+
+    // All this garbage is to make sure the test sets up buffer addresses correctly so we can safely
+    // multicast to a consistent destination address
+    auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
+    auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
+    if (is_fabric_mcast) {
+        extra_input0_tensors.push_back(input_tensor0.to(device, input_tensor0_mem_config));
+        extra_input1_tensors.push_back(input_tensor1.to(device, input_tensor1_mem_config));
+    }
+    auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
+    auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
+    if (is_fabric_mcast) {
+        TT_FATAL(output_tensor0_device.buffer()->address() != input_tensor0_device.buffer()->address(), "Output tensor must be on the destination device");
+        TT_FATAL(output_tensor0_device.buffer()->address() != input_tensor1_device.buffer()->address(), "Output tensor must be on the destination device");
+        TT_FATAL(output_tensor1_device.buffer()->address() != input_tensor0_device.buffer()->address(), "Output tensor must be on the destination device");
+        TT_FATAL(output_tensor1_device.buffer()->address() != input_tensor1_device.buffer()->address(), "Output tensor must be on the destination device");
         TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
         for (size_t c = 1; c < std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction; c++) {
             log_info(tt::LogTest, "Device[{}] ID: {}", c, devices.at(c)->id());
+            extra_input0_tensors.push_back(input_tensor0.to(devices.at(c), input_tensor0_mem_config));
+            extra_input1_tensors.push_back(input_tensor1.to(devices.at(c), input_tensor1_mem_config));
             if (c == output_tensor_dest_device_index) {
                 continue;
             }
-            extra_output0_tensors.push_back(output_tensor0.to(devices.at(c), output_tensor0_mem_config));
-            extra_output1_tensors.push_back(output_tensor1.to(devices.at(c), output_tensor1_mem_config));
-            TT_ASSERT(extra_output0_tensors.back().buffer()->address() == output_tensor0_device.buffer()->address(), "Extra output tensors must have the same address");
-            TT_ASSERT(extra_output1_tensors.back().buffer()->address() == output_tensor1_device.buffer()->address(), "Extra output tensors must have the same address");
+            if (c != 0) {
+                extra_output0_tensors.push_back(output_tensor0.to(devices.at(c), output_tensor0_mem_config));
+                extra_output1_tensors.push_back(output_tensor1.to(devices.at(c), output_tensor1_mem_config));
+            }
+            TT_FATAL(extra_output0_tensors.back().buffer()->address() == output_tensor0_device.buffer()->address(), "Extra output tensors must have the same address");
+            TT_FATAL(extra_output1_tensors.back().buffer()->address() == output_tensor1_device.buffer()->address(), "Extra output tensors must have the same address");
+            TT_FATAL(extra_input0_tensors.back().buffer()->address() != input_tensor0_device.buffer()->address(), "Extra input tensors must have different address");
+            TT_FATAL(extra_input1_tensors.back().buffer()->address() != input_tensor1_device.buffer()->address(), "Extra input tensors must have different address");
         }
     }
+
 
     log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
     log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());
@@ -827,7 +850,7 @@ bool RunLocalTestWithMultiInputReaders(
     bool pass = true;
     constexpr bool enable_check = true;
     if constexpr (enable_check) {
-        log_info(tt::LogTest, "Reading back outputs and comparing");
+        log_info(tt::LogTest, "Reading back outputs");
         auto output0_cpu = output_tensor0_device.cpu();
         auto output1_cpu = output_tensor1_device.cpu();
 
@@ -847,6 +870,7 @@ bool RunLocalTestWithMultiInputReaders(
         TT_FATAL(input0_copyback_check_passed, "Input 0 copyback check failed");
         TT_FATAL(input1_copyback_check_passed, "Input 1 copyback check failed");
 
+        log_info(tt::LogTest, "Comparing outputs");
         pass &= run_output_check(in0_tensor_data, out0_tensor_data) == Correctness::Correct;
         if (pass) {
             log_info(tt::LogTest, "Output check passed for output 0");
@@ -1286,7 +1310,8 @@ bool RunMultiInputReaderTestPropagateFullTensorIn(
     MemoryConfig const& in0_memory_config,
     MemoryConfig const& in1_memory_config,
     MemoryConfig const& out0_memory_config,
-    MemoryConfig const& out1_memory_config
+    MemoryConfig const& out1_memory_config,
+    TwoInputReaderKernelWriteMode test_writeback_mode
 ) {
     auto logical_shape = tensor_shape.logical_shape();
     auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
@@ -1339,7 +1364,7 @@ bool RunMultiInputReaderTestPropagateFullTensorIn(
         out1_tensor_slice,
 
         page_size,
-        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK,
+        test_writeback_mode,//TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK,
         ttnn::ccl::cmd::LocalOnlyCommandDestArgs{}
     );
 
@@ -1353,7 +1378,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_SinglePageTile)
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1365,7 +1391,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0) {
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1375,7 +1402,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1390,7 +1417,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
         mem_config,
         mem_config,
         mem_config,
-        mem_config
+        mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1399,7 +1427,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1414,7 +1442,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
         mem_config,
         mem_config,
         mem_config,
-        mem_config
+        mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1423,7 +1452,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     auto logical_shape = tensor_shape.logical_shape();
     auto mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
@@ -1438,7 +1467,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
         mem_config,
         mem_config,
         mem_config,
-        mem_config
+        mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1449,7 +1479,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     Layout const layout = Layout::TILE;
     auto input_mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{0, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3]},
@@ -1460,7 +1490,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     );
     auto output_mem_config = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{3, 0}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / 4},
@@ -1475,7 +1505,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
         input_mem_config,
         input_mem_config,
         output_mem_config,
-        output_mem_config
+        output_mem_config,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1490,7 +1521,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     size_t out_shard_grid_y = 1;
     auto mem_config0 = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{in_shard_grid_x - 1, in_shard_grid_y - 1}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (in_shard_grid_x * in_shard_grid_y)},
@@ -1501,7 +1532,7 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
     );
     auto mem_config1 = MemoryConfig(
         TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
+        BufferType::L1,
         ShardSpec(
             CoreRangeSet{std::set<CoreRange>{CoreRange{CoreCoord{0, 0}, CoreCoord{out_shard_grid_x - 1, out_shard_grid_y - 1}}}},
             {logical_shape[0] * logical_shape[1] * logical_shape[2], logical_shape[3] / (out_shard_grid_x * out_shard_grid_y)},
@@ -1516,7 +1547,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, MultiInputReader_MultiPage0_Shar
         mem_config0,
         mem_config1,
         mem_config1,
-        mem_config0
+        mem_config0,
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1533,7 +1565,8 @@ TEST(WorkerCclCommandProcessingKernelLocalMode, DISABLED_MultiInputReader_MultiP
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
         MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
-        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        TwoInputReaderKernelWriteMode::LOCAL_WRITEBACK
     );
     ASSERT_TRUE(pass);
 }
@@ -1741,7 +1774,7 @@ TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4Page
         num_devices
     );
 }
-TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4PageTile_TwoHop) {
+TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, DMultiInputReader_4PageTile_TwoHop) {
     ttnn::Shape tensor_shape = {1, 1, 128, 32}; // 16384 crashes... TBD
     constexpr size_t distance_dest_device = 2;
     constexpr size_t num_devices = 4;
