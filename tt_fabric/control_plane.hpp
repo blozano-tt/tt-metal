@@ -4,9 +4,10 @@
 
 #pragma once
 
-#include "routing_table_generator.hpp"
+#include "tt_fabric/routing_table_generator.hpp"
 #include "tt_metal/detail/tt_metal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
+#include "tt_fabric/hw/inc/routing_table.h"
 
 namespace tt::tt_fabric {
 
@@ -35,9 +36,9 @@ class ControlPlane {
     std::vector<std::vector<std::unordered_map<RoutingDirection, std::vector<PhysicalEthChannel>>>>
         router_port_directions_to_physical_eth_chan_map_;
     // tables[mesh_id][chip_id][eth_chan]
-    std::vector<std::vector<std::vector<std::vector<std::uint16_t>>>>
+    std::vector<std::vector<std::vector<std::vector<chan_id_t>>>>
         intra_mesh_routing_tables_;  // table that will be written to each ethernet core
-    std::vector<std::vector<std::vector<std::vector<std::uint16_t>>>>
+    std::vector<std::vector<std::vector<std::vector<chan_id_t>>>>
         inter_mesh_routing_tables_;  // table that will be written to each ethernet core
 
     std::vector<chip_id_t> get_mesh_physical_chip_ids(

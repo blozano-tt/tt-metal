@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "control_plane.hpp"
+#include "tt_fabric/control_plane.hpp"
 
 namespace tt::tt_fabric {
 
@@ -46,7 +46,7 @@ ControlPlane::ControlPlane(const std::string& mesh_graph_desc_yaml_file) {
                                                            "tests/tt_metal/tt_fabric/common/tg_cluster_desc.yaml";
         this->initialize_from_cluster_desc_yaml_file(tg_cluster_desc_path.string());
         // TODO: uncomment this when we know where to write the routing tables to
-        // this->configure_routing_tables();
+        this->configure_routing_tables();
     } else {
         TT_FATAL(false, "Unsupported mesh graph descriptor file {}", mesh_graph_desc_yaml_file);
     }
@@ -267,7 +267,7 @@ void ControlPlane::convert_fabric_routing_table_to_chip_routing_table(std::uint3
                 for (const auto& [direction, eth_chans_on_side] :
                      this->router_port_directions_to_physical_eth_chan_map_[mesh_id][src_chip_id]) {
                     for (int plane_id = 0; plane_id < eth_chans_on_side.size(); plane_id++) {
-                        // Wrap around in case there are more ethernet channels on source than ethernet channesl in
+                        // Wrap around in case there are more ethernet channels on source than ethernet channels in
                         // target direction
                         int target_direction_plane_id = plane_id % eth_chans_in_target_direction.size();
                         if (src_chip_id == dst_chip_id) {
@@ -359,6 +359,10 @@ void ControlPlane::write_routing_tables_to_chip(mesh_id_t mesh_id, chip_id_t chi
     // Looping over chip_intra/inter_mesh_routing_tables will write to all cores, even if they don't have ethernet links
     for (const auto& [direction, eth_chans] :
          this->router_port_directions_to_physical_eth_chan_map_[mesh_id][chip_id]) {
+      if (mesh_id != 4 or chip_id != 0) {
+          continue;
+      }
+      std::cout << " writing to mesh " << mesh_id << " chip " << chip_id << std::endl;
         for (const auto& eth_chan : eth_chans) {
             // eth_chans are the active ethernet channels on this chip
             const auto& eth_chan_intra_mesh_routing_table = chip_intra_mesh_routing_tables[eth_chan];
@@ -384,11 +388,13 @@ void ControlPlane::write_routing_tables_to_chip(mesh_id_t mesh_id, chip_id_t chi
                 }
                 inter_mesh_data.push_back(entry);
             }
+            routing_table_t intra_mesh_data2, inter_mesh_data2;
+            tt::tt_fabric::pack_routing_table(&intra_mesh_data2, eth_chan_intra_mesh_routing_table.data(), eth_chan_intra_mesh_routing_table.size());
 
             // Write data to physical eth core
             tt_cxy_pair physical_eth_core(
                 physical_chip_id, tt::Cluster::instance().get_soc_desc(physical_chip_id).ethernet_cores[eth_chan]);
-            /*std::cout << " dumping routing table entry data for eth core " << physical_eth_core.str() << std::endl <<
+            std::cout << " dumping routing table entry data for eth core " << physical_eth_core.str() << std::endl <<
             "  intra mesh table: "; for (const auto& entry: intra_mesh_data) { std::cout << std::hex << "0x" << entry <<
             " " << std::dec;
             }
@@ -396,7 +402,19 @@ void ControlPlane::write_routing_tables_to_chip(mesh_id_t mesh_id, chip_id_t chi
             for (const auto& entry: inter_mesh_data) {
                 std::cout << std::hex << "0x" << entry << " " << std::dec;
             }
-            std::cout << std::endl;*/
+            std::cout << std::endl;
+            // DTEMP DUMPE
+            std::cout << " HEREHERHERHERHERHERHERH " << std::endl;
+            std::cout << " dumping routing table entry data for eth core " << physical_eth_core.str() << std::endl <<
+            "  intra mesh table: "; for (const auto& entry: intra_mesh_data2.dest_entry) { std::cout << std::hex << "0x" << (std::uint16_t)entry <<
+            " " << std::dec;
+            }
+            std::cout << std::endl << "  inter mesh table: ";
+            for (const auto& entry: inter_mesh_data2.dest_entry) {
+                std::cout << std::hex << "0x" << (std::uint16_t)entry << " " << std::dec;
+            }
+            std::cout << std::endl;
+
             tt::Cluster::instance().write_core(
                 intra_mesh_data.data(),
                 intra_mesh_data.size() * sizeof(uint32_t),
