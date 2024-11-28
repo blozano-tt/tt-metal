@@ -491,6 +491,7 @@ void generate_multi_input_test_worker_reader_kernel(
     ttnn::ccl::cmd::CclCommandDestArgs const& dest_args
     ) {
 
+    bool fabric_enabled = std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args) || std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args);
     using namespace ttnn::ccl::cmd::uops;
     using namespace ttnn::ccl::cmd;
     tt::log_trace(tt::LogTest, "Generating multi input test worker reader kernel for command type: {}", static_cast<uint32_t>(command_type));
@@ -514,7 +515,7 @@ void generate_multi_input_test_worker_reader_kernel(
     // Add the main tensor slice commands
     if (command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB) {
         log_trace(tt::LogTest, "Adding local noc read");
-        if (chip0_worker_forward_fabric_connection.has_value() || chip0_worker_backward_fabric_connection.has_value()) {
+        if (fabric_enabled) {
             ccl_command_stream0.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in0_command_tensor_slice, cb_indices.at(0)));
             ccl_command_stream1.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in1_command_tensor_slice, cb_indices.at(1)));
         } else {
@@ -753,45 +754,24 @@ bool RunLocalTestWithMultiInputReaders(
     TT_ASSERT(input_tensor0.get_logical_shape()[-2] != 1);
 
     bool is_fabric_mcast = std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args);
-    std::vector<Tensor> extra_input0_tensors;
-    std::vector<Tensor> extra_input1_tensors;
-    std::vector<Tensor> extra_output0_tensors;
-    std::vector<Tensor> extra_output1_tensors;
+    std::vector<Tensor> input0_tensors;
+    std::vector<Tensor> input1_tensors;
+    std::vector<Tensor> output0_tensors;
+    std::vector<Tensor> output1_tensors;
 
     // All this garbage is to make sure the test sets up buffer addresses correctly so we can safely
     // multicast to a consistent destination address
-    auto input_tensor0_device = input_tensor0.to(device, input_tensor0_mem_config);
-    auto input_tensor1_device = input_tensor1.to(device, input_tensor1_mem_config);
-    if (is_fabric_mcast) {
-        extra_input0_tensors.push_back(input_tensor0.to(device, input_tensor0_mem_config));
-        extra_input1_tensors.push_back(input_tensor1.to(device, input_tensor1_mem_config));
-    }
-    auto output_tensor0_device = output_tensor0.to(output_tensor_dest_device, output_tensor0_mem_config);
-    auto output_tensor1_device = output_tensor1.to(output_tensor_dest_device, output_tensor1_mem_config);
-    if (is_fabric_mcast) {
-        TT_FATAL(output_tensor0_device.buffer()->address() != input_tensor0_device.buffer()->address(), "Output tensor must be on the destination device");
-        TT_FATAL(output_tensor0_device.buffer()->address() != input_tensor1_device.buffer()->address(), "Output tensor must be on the destination device");
-        TT_FATAL(output_tensor1_device.buffer()->address() != input_tensor0_device.buffer()->address(), "Output tensor must be on the destination device");
-        TT_FATAL(output_tensor1_device.buffer()->address() != input_tensor1_device.buffer()->address(), "Output tensor must be on the destination device");
-        TT_ASSERT(output_tensor_dest_device_index != 0, "Output tensor destination device index must be non-zero");
-        for (size_t c = 1; c < std::get<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args).num_targets_forward_direction; c++) {
-            log_info(tt::LogTest, "Device[{}] ID: {}", c, devices.at(c)->id());
-            extra_input0_tensors.push_back(input_tensor0.to(devices.at(c), input_tensor0_mem_config));
-            extra_input1_tensors.push_back(input_tensor1.to(devices.at(c), input_tensor1_mem_config));
-            if (c == output_tensor_dest_device_index) {
-                continue;
-            }
-            if (c != 0) {
-                extra_output0_tensors.push_back(output_tensor0.to(devices.at(c), output_tensor0_mem_config));
-                extra_output1_tensors.push_back(output_tensor1.to(devices.at(c), output_tensor1_mem_config));
-            }
-            TT_FATAL(extra_output0_tensors.back().buffer()->address() == output_tensor0_device.buffer()->address(), "Extra output tensors must have the same address");
-            TT_FATAL(extra_output1_tensors.back().buffer()->address() == output_tensor1_device.buffer()->address(), "Extra output tensors must have the same address");
-            TT_FATAL(extra_input0_tensors.back().buffer()->address() != input_tensor0_device.buffer()->address(), "Extra input tensors must have different address");
-            TT_FATAL(extra_input1_tensors.back().buffer()->address() != input_tensor1_device.buffer()->address(), "Extra input tensors must have different address");
-        }
+    for (size_t i = 0; i < devices.size(); i++) {
+        input0_tensors.push_back(input_tensor0.to(devices.at(i), input_tensor0_mem_config));
+        input1_tensors.push_back(input_tensor1.to(devices.at(i), input_tensor1_mem_config));
+        output0_tensors.push_back(output_tensor0.to(devices.at(i), output_tensor0_mem_config));
+        output1_tensors.push_back(output_tensor1.to(devices.at(i), output_tensor1_mem_config));
     }
 
+    auto input_tensor0_device = input0_tensors.at(0);
+    auto input_tensor1_device = input1_tensors.at(0);
+    auto output_tensor0_device = output0_tensors.at(output_tensor_dest_device_index);
+    auto output_tensor1_device = output1_tensors.at(output_tensor_dest_device_index);
 
     log_info(tt::LogTest, "input_tensor0_device->address(): {}", input_tensor0_device.buffer()->address());
     log_info(tt::LogTest, "input_tensor1_device->address(): {}", input_tensor1_device.buffer()->address());

@@ -353,7 +353,7 @@ struct command_context_t final {
     FORCE_INLINE void fetch_next_command() {
         populated = true;
 
-        DPRINT << "Update header from idx: " << (uint32_t)arg_idx << "\n";
+        // DPRINT << "Update header from idx: " << (uint32_t)arg_idx << "\n";
         this->current_cmd_header = ttnn::ccl::cmd::CclCommandHeader::from_uint32(get_arg_val<uint32_t>(arg_idx++));
         // TODO: based on command category/class, some of this setup could be shared
         #ifdef DEBUG_PRINT_ENABLED
@@ -408,7 +408,7 @@ void update_ccl_command(
     // DPRINT << "CMD (code=" << (uint32_t)cmd.code << ", dst_t=" << (uint32_t)cmd.dest_type << ", arg_count=" << (uint32_t)cmd.arg_count << ")\n";
     // #endif
     arg_idx_t arg_idx_old = arg_idx;
-    DPRINT << "Cmd has " << (uint32_t)cmd_header.arg_count << " args\n";
+    // DPRINT << "Cmd has " << (uint32_t)cmd_header.arg_count << " args\n";
     for (arg_idx_t i = 0; i < cmd_header.arg_count; i++) {
 
         // Note that we choose to reinterpret our pointers as volatile so that in the future we can add streaming
@@ -455,7 +455,7 @@ void update_ccl_command(
             case CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE:
                 CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor.worker_pages_per_slice);
                 #ifdef DEBUG_PRINT_ENABLED
-                // DPRINT << "Updating worker pages per slice: " << (uint32_t)cmd_tensor.worker_pages_per_slice << "\n";
+                // DPRINT << "W s p p: " << (uint32_t)cmd_tensor.worker_pages_per_slice << "\n";
                 // DPRINT << "\ttook " << (uint32_t)(arg_idx - arg_idx_old) << " args to update worker pages per slice\n";
                 #endif
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_WORKER_PAGES_PER_SLICE>::size_in_words();
@@ -464,6 +464,7 @@ void update_ccl_command(
                 CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::unpack(reinterpret_cast<volatile uint32_t*>(get_arg_addr(arg_idx)), cmd_tensor);
                 arg_idx += CclCommandArg<CclCommandArgCode::SET_FULL_TENSOR_SLICE_SPEC_IN_PAGES>::size_in_words();
                 #ifdef DEBUG_PRINT_ENABLED
+                DPRINT << "W s p p: " << (uint32_t)cmd_tensor.worker_pages_per_slice << "\n";
                 // DPRINT << "Updating full tensor slice spec: (tensor_shape: w=" << (uint32_t)cmd_tensor.tensor_shape.w << ", z=" << (uint32_t)cmd_tensor.tensor_shape.z << ", y=" << (uint32_t)cmd_tensor.tensor_shape.y << ", x=" << (uint32_t)cmd_tensor.tensor_shape.x << "). " << (uint32_t)(arg_idx - arg_idx_old) << " args consumed\n";
                 #endif
                 break;
@@ -482,7 +483,7 @@ void update_ccl_command(
                 auto& addr_info = src_dest_type == SRC_DEST_TYPE::SRC ? cmd_ctx.src_addr_info : cmd_ctx.dest_addr_info;
                 auto& cmd_ctx_addr_type = src_dest_type == SRC_DEST_TYPE::SRC ? cmd_ctx.src_addr_type : cmd_ctx.dest_addr_type;
                 cmd_ctx_addr_type = addr_type;
-                DPRINT << "Setting address info tp: " << (uint32_t)addr_type << "\n";
+                // DPRINT << "Setting address info tp: " << (uint32_t)addr_type << "\n";
                 switch (addr_type) {
                     case ttnn::ccl::cmd::CclCommandAddrType::CIRCULAR_BUFFER_ID:
                         cmd_ctx.cb_id = command_arg_header.inline_value2;
@@ -596,7 +597,7 @@ FORCE_INLINE void try_advance_atomic_inc(command_context_t<Addrgen> &cmd_ctx) {
     } else {
         // TODO: implement local atomic inc
         const uint64_t dest_noc_addr = get_noc_addr(dest_noc0_x, dest_noc0_y, dest_bank_addr);
-        DPRINT << "lcl atinc: " << (uint64_t)dest_noc_addr << "\n";
+        // DPRINT << "lcl atinc: " << (uint64_t)dest_noc_addr << "\n";
         noc_semaphore_inc(dest_noc_addr, increment_value);
     }
 }
@@ -623,8 +624,9 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
     uint16_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::PacketHeader) : 0; // Fabric doesn't support reads, nor do current use cases expect/require this behaviour
     // size_t header_padding = sizeof(tt::fabric::PacketHeader);
 
-    DPRINT << "tensor -> CB : " << (uint32_t)cmd_ctx.cb_id << "\n";
+    DPRINT << "tensor -> CB :\n";// " << (uint32_t)cmd_ctx.cb_id << "\n";
     // DPRINT << "padding: " << (uint32_t)header_padding << "\n";
+    DPRINT << "Tensor -> CB: " << (uint32_t)header_padding << "\n";//" << (uint32_t)cmd_ctx.cb_id << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const uint16_t max_pages_readable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -635,6 +637,7 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
     l1_write_addr += header_padding;
 
     for (uint16_t i = 0; i < max_pages_readable; i += contig_pages_advanced) {
+        DPRINT << "L\n";
 
         auto const [noc_addr, contig_pages_] = get_noc_addr_and_contiguous_pages<TENSOR_LAYOUT, MEM_LAYOUT>(
             cmd_specific_ctx.curr_tile_id,
@@ -647,7 +650,7 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
             contig_pages_advanced = std::min<uint16_t>(max_pages_readable, contig_pages_);
             contig_pages_advanced = std::min<uint16_t>(cmd_ctx.packet_size_in_pages - i, contig_pages_);
             // DPRINT << "\tnoc_read( " << (uint64_t)noc_addr << ", " << (uint32_t)l1_write_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
-
+            DPRINT << "nar to " << (uint32_t)l1_write_addr << "\n";
             noc_async_read(noc_addr, l1_write_addr, cmd_ctx.page_size * contig_pages_advanced);
         }
         l1_write_addr += cmd_ctx.page_size * contig_pages_advanced;
@@ -661,10 +664,13 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
             cmd_ctx.command_tensor.tensor_shape,
             contig_pages_advanced
         );
+
+        // DPRINT << "\tWrote " << (uint32_t)contig_pages_advanced << " pages\n";
     }
 
     noc_async_read_barrier();
     // TODO: Move to tagged reads so we don't need to block here
+    // DPRINT << "Pushing pgs: " << (uint32_t)cmd_ctx.packet_size_in_pages << "\n";
     cb_push_back(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
 }
 
@@ -681,6 +687,7 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
     const auto [dest_noc_xy, dest_addr] = get_noc_address_components(noc0_dest_noc_addr);
     const size_t payload_l1_address = l1_read_addr + sizeof(tt::fabric::PacketHeader);
     // Note that `noc0_dest_noc_addr` is 0 based, so we need to regenerate the address for this kernel's `noc_index`
+    DPRINT << "naw1 " << (uint64_t)payload_l1_address << ", " << (uint64_t)get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr) << ", " << (uint32_t)payload_size_bytes << "\n";
     noc_async_write(payload_l1_address, get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr), payload_size_bytes);
     //
     // TODO: MAKE SURE `dest_noc_xy` is noc0 based
@@ -728,7 +735,7 @@ FORCE_INLINE void write_and_advance_local_read_address_for_fabric_write(
 
 
 template <typename Addrgen>
-FORCE_INLINE void write_and_advance_local_read_address(
+FORCE_INLINE void write_payload_then_advance_read_address(
     uint64_t noc0_dest_noc_addr,
     command_context_t<Addrgen> &cmd_ctx,
     wrapped_worker_slice_read_context &cmd_specific_ctx,
@@ -756,6 +763,7 @@ FORCE_INLINE void write_and_advance_local_read_address(
             // Conver to our local noc_index based address
             auto dest_noc_addr = get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr);
             // DPRINT << "\tlcl noc_write( " << (uint64_t)dest_noc_addr << ", " << (uint32_t)l1_read_addr << ", " << (uint32_t)(cmd_ctx.page_size * contig_pages_advanced) << " )\n";
+            DPRINT << "naw " << (uint64_t)l1_read_addr + header_padding << ", " << (uint64_t)get_noc_addr(dest_noc_xy.x, dest_noc_xy.y, dest_addr) << ", " << (uint32_t)cmd_ctx.page_size * contig_pages_advanced << "\n";
             noc_async_write(l1_read_addr + header_padding, dest_noc_addr, cmd_ctx.page_size * contig_pages_advanced);
             l1_read_addr += cmd_ctx.page_size * contig_pages_advanced;
         } break;
@@ -783,8 +791,8 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
     if (!cb_pages_available_at_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages)) {
         return;
     }
-    DPRINT << "CB -> tensor: " << (uint32_t)cmd_ctx.cb_id << "\n";
     size_t header_padding = cmd_ctx.command_requires_fabric() ? sizeof(tt::fabric::PacketHeader) : 0;
+    DPRINT << "CB -> tensor: " << (uint32_t)header_padding << "\n";//" << (uint32_t)cmd_ctx.cb_id << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const uint16_t max_pages_writable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
@@ -799,6 +807,7 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
     uint16_t contig_pages_advanced = 1;
     for (uint16_t i = 0; i < max_pages_writable; i += contig_pages_advanced) {
 
+        // DPRINT << "L\n";
         // This needs to be cleaned up a little bit.
         // There's a basic usability issue here in that when/if the write is sent over the fabric,
         // then the fabric expects noc x/y coordinates to be provided as noc0 coordinates.
@@ -817,7 +826,7 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
         contig_pages_advanced = std::min<uint16_t>(contig_pages_, max_pages_writable);
         contig_pages_advanced = std::min<uint16_t>(cmd_ctx.packet_size_in_pages - i, contig_pages_);
 
-        write_and_advance_local_read_address(
+        write_payload_then_advance_read_address(
             noc0_dest_noc_addr,
             cmd_ctx,
             cmd_specific_ctx,
@@ -825,6 +834,8 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             header_padding,
             contig_pages_advanced
         );
+
+        DPRINT << "H\n";
 
         auto done_worker_slice = ttnn::ccl::v2::advance_worker_global_page(
             cmd_specific_ctx.curr_tile_id, // Updated internally
@@ -836,10 +847,14 @@ FORCE_INLINE void try_advance_write_tensor_from_cb(command_context_t<Addrgen> &c
             contig_pages_advanced
         );
 
+        DPRINT << "J\n";
+        // DPRINT << "\tRead " << (uint32_t)contig_pages_advanced << " pages\n";
     }
+    DPRINT << "D\n";
     noc_async_writes_flushed();
 
     // TODO: Move to tagged reads so we don't need to block here
+    DPRINT << "popping pgs: " << (uint32_t)cmd_ctx.packet_size_in_pages << "\n";
     cb_pop_front(cmd_ctx.cb_id, cmd_ctx.packet_size_in_pages);
 }
 
@@ -869,6 +884,7 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
         case ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_EDM: // STREAM TENSOR TO CB
         case ttnn::ccl::cmd::CclCommandCode::STREAM_CB_TO_TENSOR:
             if (cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx.offset_into_worker_slice >= cmd_ctx.command_tensor.worker_pages_per_slice) {
+                DPRINT << "Completing tensor_stream command\n";
                 // DPRINT << "Completing tensor_stream command\n";
                 cmd_ctx.complete_current_command();
             }

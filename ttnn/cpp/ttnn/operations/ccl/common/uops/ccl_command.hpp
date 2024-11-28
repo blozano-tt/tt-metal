@@ -468,6 +468,8 @@ enum CclCommandDestType : uint8_t {
     CHIP_MULTICAST = tt::fabric::CHIP_MULTICAST,
     CHIP_LOCAL_ONLY = 2
 };
+static_assert(tt::fabric::CHIP_UNICAST < 2);
+static_assert(tt::fabric::CHIP_MULTICAST < 2);
 struct DestTypeArgsNull {
 };
 static_assert(sizeof(DestTypeArgsNull) <= 2);
