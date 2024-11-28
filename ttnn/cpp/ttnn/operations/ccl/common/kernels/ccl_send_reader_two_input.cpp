@@ -519,7 +519,7 @@ void update_ccl_command(
             } break;
 
             default: {
-                DPRINT << "Invalid command_arg_header at i=" << (uint32_t)arg_idx << " : .code=" << (uint32_t)command_arg_code << ", .inline_value0=" << (uint32_t)command_arg_header.inline_value0 << ", .inline_value1=" << (uint32_t)command_arg_header.inline_value1 << ", .inline_value2=" << (uint32_t)command_arg_header.inline_value2 << "\n";
+                // DPRINT << "Invalid command_arg_header at i=" << (uint32_t)arg_idx << " : .code=" << (uint32_t)command_arg_code << ", .inline_value0=" << (uint32_t)command_arg_header.inline_value0 << ", .inline_value1=" << (uint32_t)command_arg_header.inline_value1 << ", .inline_value2=" << (uint32_t)command_arg_header.inline_value2 << "\n";
                 ASSERT(false);
 
             }
@@ -626,7 +626,7 @@ FORCE_INLINE void try_advance_read_tensor_to_cb(command_context_t<Addrgen> &cmd_
 
     DPRINT << "tensor -> CB :\n";// " << (uint32_t)cmd_ctx.cb_id << "\n";
     // DPRINT << "padding: " << (uint32_t)header_padding << "\n";
-    DPRINT << "Tensor -> CB: " << (uint32_t)header_padding << "\n";//" << (uint32_t)cmd_ctx.cb_id << "\n";
+    // DPRINT << "Tensor -> CB: " << (uint32_t)header_padding << "\n";//" << (uint32_t)cmd_ctx.cb_id << "\n";
 
     wrapped_worker_slice_read_context &cmd_specific_ctx = cmd_ctx.cmd_specific_ctx.wrapped_worker_slice_read_ctx;
     const uint16_t max_pages_readable = std::min<size_t>(cmd_ctx.packet_size_in_pages, cmd_ctx.command_tensor.worker_pages_per_slice - cmd_specific_ctx.offset_into_worker_slice);
