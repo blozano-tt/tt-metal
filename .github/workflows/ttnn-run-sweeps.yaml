@@ -85,6 +85,7 @@ on:
           - eltwise.unary.erfinv.erfinv
           - eltwise.unary.i0.i0
           - eltwise.unary.silu.silu
+          - eltwise.unary.selu.selu
           - eltwise.unary.silu.silu_pytorch2
           - eltwise.unary.glu.glu
           - eltwise.unary.geglu.geglu
