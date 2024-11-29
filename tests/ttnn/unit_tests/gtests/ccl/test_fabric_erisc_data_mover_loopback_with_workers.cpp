@@ -28,6 +28,8 @@
 
 #include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
 
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -516,29 +518,29 @@ void generate_multi_input_test_worker_reader_kernel(
     if (command_type == ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB) {
         log_trace(tt::LogTest, "Adding local noc read");
         if (fabric_enabled) {
-            ccl_command_stream0.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in0_command_tensor_slice, cb_indices.at(0)));
-            ccl_command_stream1.push_back(build_read_tensor_slice_to_cb_for_eventual_fabric_write(in1_command_tensor_slice, cb_indices.at(1)));
+            ccl_command_stream0.push_back(read_tensor_slice_to_cb_for_eventual_fabric_write(in0_command_tensor_slice, cb_indices.at(0)));
+            ccl_command_stream1.push_back(read_tensor_slice_to_cb_for_eventual_fabric_write(in1_command_tensor_slice, cb_indices.at(1)));
         } else {
-            ccl_command_stream0.push_back(build_read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0)));
-            ccl_command_stream1.push_back(build_read_tensor_slice_to_cb(in1_command_tensor_slice, cb_indices.at(1)));
+            ccl_command_stream0.push_back(read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0)));
+            ccl_command_stream1.push_back(read_tensor_slice_to_cb(in1_command_tensor_slice, cb_indices.at(1)));
         }
     } else {
         if (std::holds_alternative<ttnn::ccl::cmd::LocalOnlyCommandDestArgs>(dest_args)) {
             log_trace(tt::LogTest, "Adding local noc write");
-            ccl_command_stream0.push_back(build_local_write_cb_to_tensor_slice(in0_command_tensor_slice, cb_indices.at(0)));
-            ccl_command_stream1.push_back(build_local_write_cb_to_tensor_slice(in1_command_tensor_slice, cb_indices.at(1)));
+            ccl_command_stream0.push_back(local_write_cb_to_tensor_slice(in0_command_tensor_slice, cb_indices.at(0)));
+            ccl_command_stream1.push_back(local_write_cb_to_tensor_slice(in1_command_tensor_slice, cb_indices.at(1)));
         } else {
             if (std::holds_alternative<ttnn::ccl::cmd::UnicastCommandDestArgs>(dest_args)) {
                 log_trace(tt::LogTest, "Adding fabric unicast write command. Distance: {}. Forward: {}", std::get<UnicastCommandDestArgs>(dest_args).distance_in_hops, std::get<UnicastCommandDestArgs>(dest_args).is_forward_direction);
-                ccl_command_stream0.push_back(build_fabric_write_cb_to_tensor_slice(
+                ccl_command_stream0.push_back(fabric_write_cb_to_tensor_slice(
                     in0_command_tensor_slice, cb_indices.at(0), UnicastCommandDestArgs{std::get<UnicastCommandDestArgs>(dest_args)}));
-                ccl_command_stream1.push_back(build_fabric_write_cb_to_tensor_slice(
+                ccl_command_stream1.push_back(fabric_write_cb_to_tensor_slice(
                     in1_command_tensor_slice, cb_indices.at(1), UnicastCommandDestArgs{std::get<UnicastCommandDestArgs>(dest_args)}));
             } else if (std::holds_alternative<ttnn::ccl::cmd::MulticastCommandDestArgs>(dest_args)) {
                 log_trace(tt::LogTest, "Adding fabric multicast write command. Forward: {}. Backward: {}", std::get<MulticastCommandDestArgs>(dest_args).num_targets_forward_direction, std::get<MulticastCommandDestArgs>(dest_args).num_targets_backward_direction);
-                ccl_command_stream0.push_back(build_fabric_write_cb_to_tensor_slice(
+                ccl_command_stream0.push_back(fabric_write_cb_to_tensor_slice(
                     in0_command_tensor_slice, cb_indices.at(0), MulticastCommandDestArgs{std::get<MulticastCommandDestArgs>(dest_args)}));
-                ccl_command_stream1.push_back(build_fabric_write_cb_to_tensor_slice(
+                ccl_command_stream1.push_back(fabric_write_cb_to_tensor_slice(
                     in1_command_tensor_slice, cb_indices.at(1), MulticastCommandDestArgs{std::get<MulticastCommandDestArgs>(dest_args)}));
             } else {
                 log_trace(tt::LogTest, "WTF? Should have been caught earlier");
@@ -557,17 +559,17 @@ void generate_multi_input_test_worker_reader_kernel(
         auto second_command_stream_done_semaphore_id = CreateSemaphore(program, worker_core_range, 0);
 
         auto& fabric_teardown_command_stream = ccl_command_stream0;
-        fabric_teardown_command_stream.push_back(build_local_semaphore_wait(second_command_stream_done_semaphore_id, 1));
+        fabric_teardown_command_stream.push_back(local_semaphore_wait(second_command_stream_done_semaphore_id, 1));
 
         auto& non_fabric_teardown_command_stream = ccl_command_stream1;
         TT_FATAL(&fabric_teardown_command_stream != &non_fabric_teardown_command_stream, "The fabric teardown command stream and non-teardown command stream were mapped to the same command stream. Internal logic error.");
-        non_fabric_teardown_command_stream.push_back(build_local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1));
+        non_fabric_teardown_command_stream.push_back(local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1));
 
         for (auto const& edm_termination_info : edm_termination_infos.value()) {
             if (edm_termination_info.distance != 0) {
                 log_info(tt::LogTest, "Adding fabric unicast command for edm_termination_info. Distance: {}", edm_termination_info.distance);
                 log_info(tt::LogTest, "\tcore x={}, y={}", edm_termination_info.edm_noc_x, edm_termination_info.edm_noc_y);
-                fabric_teardown_command_stream.push_back(build_fabric_unicast_absolute_address_semaphore_inc(
+                fabric_teardown_command_stream.push_back(fabric_unicast_absolute_address_semaphore_inc(
                     CclCommandAddrAbsoluteAddress{edm_termination_info.termination_addr},
                     CclCommandAtomicInc{1},
                     edm_termination_info.edm_noc_x,
@@ -576,7 +578,7 @@ void generate_multi_input_test_worker_reader_kernel(
             } else {
                 log_info(tt::LogTest, "Adding local noc unicast command for edm_termination_info");
                 log_info(tt::LogTest, "\tcore x={}, y={}", edm_termination_info.edm_noc_x, edm_termination_info.edm_noc_y);
-                fabric_teardown_command_stream.push_back(build_local_chip_noc_absolute_address_semaphore_inc(
+                fabric_teardown_command_stream.push_back(local_chip_noc_absolute_address_semaphore_inc(
                     edm_termination_info.edm_noc_x,
                     edm_termination_info.edm_noc_y,
                     edm_termination_info.termination_addr,
@@ -1829,7 +1831,7 @@ TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_4Page
     );
 }
 TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_lotsPageTile_ThreeHop) {
-    ttnn::Shape tensor_shape = {1, 1, 64, 16384};// crashes... TBD
+    ttnn::Shape tensor_shape = {1, 1, 64, 16384};
     constexpr size_t distance_dest_device = 3;
     constexpr size_t num_devices = 4;
     RunFabricMcastFullTensorPropagateTest(
@@ -1837,4 +1839,283 @@ TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_lotsP
         distance_dest_device,
         num_devices
     );
+}
+
+
+
+TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly) {
+
+    auto programs = std::vector<Program>(1);
+    Program &program = programs[0];
+
+    T3000TestDevice test_fixture;
+    Device* device = test_fixture.devices_.at(0);
+
+    // General setup is as follows:
+    // Worker 1 reads input tensor as a sequence of slices - it forwards to an output tensor and after each slice, it
+    // writes a semaphore increment to some known semaphore address on the destination worker so the destination worker
+    // knows it's safe to read that slice.
+    // HOWEVER. the reader will be programmed to read the chunks in a different order than they were written, this way
+    // we can identify synchronization related bugs (e.g. if sender semaphore increments before writes flush)
+
+    ttnn::Shape tensor_shape = {1, 1, 64, 16384};
+    auto logical_shape = tensor_shape.logical_shape();
+    const size_t split_dim = 3;
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    constexpr size_t num_stages = 4;
+    std::array<size_t, num_stages> num_workers_per_stage = {
+        1, 1, 1, 1};
+    const size_t slices_per_stage = 4;
+    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
+    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
+    const size_t cb_packet_size_in_pages = 4;
+    const size_t num_packets_per_cb = 4;
+    auto layout = Layout::TILE;
+
+    std::vector<std::vector<size_t>> worker_chunk_read_order = {
+        {0,1,2,3}, // first input
+        {3,2,1,0}, // read in reverse order
+        {2,0,3,1}, // read in non-sequential order
+        {1,2,3,0}  // read in non-sequential order
+    };
+    std::vector<MemoryConfig> mem_configs;
+    mem_configs.reserve(num_stages + 1);
+    for (size_t i = 0; i < num_stages + 1; ++i) {
+        mem_configs.push_back(MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
+    }
+    auto const cb_index = tt::CB::c_in0;
+
+    ///// PROMOTE EVERYTHING ABOVE HERE TO ARGUMENTS TO THIS CODE WHICH WILL EVENTUALLY BECOME A FUNCTION
+    TT_FATAL(num_workers_per_stage.size() == num_stages, "Must have a read order for each stage");
+    TT_FATAL(worker_chunk_read_order.size() == num_stages, "Must have a read order for each stage");
+    for (size_t i = 0; i < num_stages; ++i) {
+        TT_FATAL(worker_chunk_read_order[i].size() == slices_per_stage, "Must have a read order for each slice");
+    }
+
+    // Validate the test setup
+    TT_FATAL(num_stages > 1, "Must have at least 2 stages");
+    TT_FATAL(num_stages < 8, "Must have at most 8 stages");
+    for (size_t i = 0; i < num_stages; ++i) {
+        TT_FATAL(num_workers_per_stage[i] > 0, "Must have at least 1 worker per stage");
+        TT_FATAL(num_workers_per_stage[i] < 8, "Must have at most 8 workers per stage");
+    }
+
+    std::vector<TensorSpec> tensor_specs;
+    tensor_specs.reserve(num_stages + 1);
+    for (size_t i = 0; i < num_stages + 1; ++i) {
+        tensor_specs.push_back(TensorSpec(logical_shape, TensorLayout(DataType::UINT32, PageConfig(layout, tt_metal::Tile()), mem_configs[i])));
+    }
+
+    // Allocate the tensors - pull to function
+    constexpr size_t num_tensors = num_stages + 1;
+    std::vector<Tensor> host_tensors;
+    std::vector<Tensor> device_tensors;
+    host_tensors.reserve(num_tensors);
+    device_tensors.reserve(num_tensors);
+    auto num_elems = std::reduce(logical_shape.cbegin(), logical_shape.cend(), 1, std::multiplies<uint32_t>());
+    host_tensors.push_back(ttnn::numpy::arange<uint32_t>(0, num_elems, 1).reshape(tensor_shape).to(layout));
+    for (size_t i = 1; i < num_tensors; ++i) {
+        host_tensors.push_back(ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape));
+    }
+    for (size_t i = 0; i < num_tensors; i++) {
+        host_tensors[i].set_tensor_spec(tensor_specs[i]);
+        device_tensors.push_back(host_tensors[i].to(device, mem_configs[i]));
+        log_info("Tensor[{}] allocated starting at address {}", i, device_tensors[i].buffer()->address());
+    }
+    TT_ASSERT(device_tensors.size() == num_tensors);
+    TT_ASSERT(device_tensors.size() == host_tensors.size());
+
+    // MAIN STUFF
+
+    // Initial setup like worker core assignment, chunk read order, etc.
+
+    std::vector<CoreRangeSet> pipeline_stage_worker_cores = {};
+    for (size_t i = 0; i < num_stages; ++i) {
+        pipeline_stage_worker_cores.push_back(CoreRangeSet(CoreRange(CoreCoord(0,i), CoreCoord(num_workers_per_stage[i] - 1,i))));
+    }
+    CoreRangeSet all_workers_cores = CoreRangeSet();
+    for (size_t i = 0; i < num_stages; ++i) {
+    }
+
+
+    // Create circular buffers
+    for (size_t stage = 0; stage < num_stages; stage++) {
+        const size_t cb_packet_size_in_pages = 4;
+        const size_t num_packets_per_cb = 4;
+        tt_metal::CircularBufferConfig cb_config =
+            tt_metal::CircularBufferConfig(cb_packet_size_in_pages * num_packets_per_cb * page_size_bytes, {{cb_index, data_format}})
+                .set_page_size(cb_index, page_size_bytes);
+        CBHandle sender_workers_cb = CreateCircularBuffer(program, pipeline_stage_worker_cores[stage], cb_config);
+    }
+
+    // Generate the reader semaphores
+    std::vector<std::vector<uint32_t>> input_tensor_semaphores;
+    input_tensor_semaphores.reserve(num_stages);
+    for (size_t stage = 0; stage < num_stages; stage++) {
+        input_tensor_semaphores.push_back({});
+        for (size_t j = 0; j < slices_per_stage; j++) {
+            input_tensor_semaphores[stage].push_back(CreateSemaphore(program, pipeline_stage_worker_cores[stage], 0));
+        }
+    }
+
+    constexpr size_t num_command_streams = 1;
+    std::vector<KernelHandle> reader_kernels;
+    std::vector<KernelHandle> writer_kernels;
+    // Create the kernel handles for each pipeline stage
+    for (size_t stage = 0; stage < num_stages; stage++) {
+        auto reader_kernel = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
+            program,
+            {tt::CB::c_in0},
+            {&device_tensors[stage]},
+            pipeline_stage_worker_cores[stage],
+            tt_metal::ReaderDataMovementConfig{},
+            num_command_streams
+        );
+        reader_kernels.push_back(reader_kernel);
+        auto writer_kernel = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
+            program,
+            {tt::CB::c_in0},
+            {&device_tensors[stage + 1]},
+            pipeline_stage_worker_cores[stage],
+            tt_metal::WriterDataMovementConfig{},
+            num_command_streams
+        );
+        writer_kernels.push_back(writer_kernel);
+    }
+
+    // Generate the tensor slices for each tensor/worker
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> tensor_slices;
+    tensor_slices.reserve(num_stages + 1);
+    for (size_t t = 0; t < num_tensors; t++) {
+        tensor_slices.push_back(ttnn::ccl::cmd::builder::generate_tensor_slices(slices_per_stage, device_tensors[t], split_dim ));
+    }
+    std::vector<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>> per_stage_worker_reader_tensor_slices;
+    std::vector<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>> per_stage_worker_writer_tensor_slices;
+    per_stage_worker_reader_tensor_slices.reserve(num_tensors);
+    per_stage_worker_writer_tensor_slices.reserve(num_tensors);
+    for (size_t stage = 0; stage < num_stages; stage++) {
+        per_stage_worker_reader_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], split_dim, tensor_slices[stage]));
+        // We could compute this once and reuse it but I am generating it twice so I can have size mismatches
+        per_stage_worker_writer_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], split_dim, tensor_slices[stage + 1]));
+        TT_FATAL(per_stage_worker_reader_tensor_slices.back().size() == num_workers_per_stage[stage], "Mismatch in tensor slices. Got {} but expected {}", per_stage_worker_reader_tensor_slices.back().size(), num_workers_per_stage[stage]);
+        TT_FATAL(per_stage_worker_writer_tensor_slices.back().size() == num_workers_per_stage[stage], "Mismatch in tensor slices. Got {} but expected {}", per_stage_worker_writer_tensor_slices.back().size(), num_workers_per_stage[stage]);
+    }
+
+    // Build the command stream for each stage/worker
+    // Seminc example
+    // - local_core_semaphore_inc(second_command_stream_done_semaphore_id, 1);
+    // semwait example
+    // - local_semaphore_wait(second_command_stream_done_semaphore_id, 1)
+    // read tensor slice to cb example
+    // - read_tensor_slice_to_cb(in0_command_tensor_slice, cb_indices.at(0))
+    // write tensor slice to cb example
+    // - build_write_tensor_slice_to_cb(out0_command_tensor_slice, cb_indices.at(0))
+    // std::vector<std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>> per_stage_worker_reader_command_streams;
+    // std::vector<std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>> per_stage_worker_writer_command_streams;
+    // per_stage_worker_reader_command_streams.reserve(num_tensors);
+    // per_stage_worker_writer_command_streams.reserve(num_tensors);
+    TT_FATAL(per_stage_worker_reader_tensor_slices.size() == num_stages, "Mismatch in tensor slices");
+    for (size_t stage = 0; stage < num_stages; stage++) {
+        bool last_stage = stage == num_stages - 1;
+        bool first_stage = stage == 0;
+        // per_stage_worker_reader_command_streams.push_back({});
+        // per_stage_worker_writer_command_streams.push_back({});
+
+        const auto worker_cores = corerange_to_cores(pipeline_stage_worker_cores[stage]);
+        TT_FATAL(worker_cores.size() == num_workers_per_stage[stage], "Mismatch in worker cores");
+        std::optional<std::vector<CoreCoord>> next_worker_cores = !last_stage ? corerange_to_cores(pipeline_stage_worker_cores[stage + 1]) : std::optional<std::vector<CoreCoord>>(std::nullopt);
+
+        // auto &reader_cmd_stream = per_stage_worker_reader_command_streams.back();
+        // auto &writer_cmd_stream = per_stage_worker_writer_command_streams.back();
+        TT_FATAL(per_stage_worker_reader_tensor_slices[stage].size() == num_workers_per_stage[stage], "Mismatch in tensor slices");
+        TT_FATAL(per_stage_worker_writer_tensor_slices[stage].size() == num_workers_per_stage[stage], "Mismatch in tensor slices");
+        for (size_t worker = 0; worker < num_workers_per_stage[stage]; worker++) {
+            std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> reader_cmd_stream;
+            std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> writer_cmd_stream;
+            TT_FATAL(per_stage_worker_reader_tensor_slices[stage][worker].size() == slices_per_stage, "Mismatch in tensor slices");
+            TT_FATAL(per_stage_worker_writer_tensor_slices[stage][worker].size() == slices_per_stage, "Mismatch in tensor slices");
+            for (size_t slice_logical = 0; slice_logical < slices_per_stage; slice_logical++) {
+                const auto slice_actual = worker_chunk_read_order[stage][slice_logical];
+                // reader
+                if (!first_stage) {
+                    reader_cmd_stream.push_back(
+                        ttnn::ccl::cmd::uops::local_semaphore_wait(input_tensor_semaphores[stage][slice_actual], num_workers_per_stage[stage - 1]));
+                }
+                reader_cmd_stream.push_back(
+                    ttnn::ccl::cmd::uops::read_tensor_slice_to_cb(per_stage_worker_reader_tensor_slices[stage][worker][slice_actual], cb_index));
+                log_info(tt::LogTest, "Worker {} reading/writing slice {}", worker, slice_actual);
+
+                // writer
+                writer_cmd_stream.push_back(
+                    ttnn::ccl::cmd::uops::local_write_cb_to_tensor_slice(per_stage_worker_writer_tensor_slices[stage][worker][slice_actual], cb_index));
+                if (not last_stage) {
+                    for (auto next_worker_xy : next_worker_cores.value()) {
+                        log_info(tt::LogTest, "Stage {} Worker {} noc seminc to core (logical) x={},y={}", stage,worker, next_worker_xy.x, next_worker_xy.y);
+                        writer_cmd_stream.push_back(ttnn::ccl::cmd::uops::local_chip_noc_semaphore_inc(
+                            device->worker_core_from_logical_core(next_worker_xy).x,
+                            device->worker_core_from_logical_core(next_worker_xy).y,
+                            input_tensor_semaphores[stage + 1][slice_actual],
+                            1));
+                    }
+                }
+            }
+            ttnn::ccl::worker_detail::generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                reader_kernels[stage],
+                {&device_tensors[stage]},
+                {page_size_bytes},
+                device,
+                cb_packet_size_in_pages, // TODO: get from fabric
+                {worker_cores.at(worker)},
+                reader_cmd_stream,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt
+            );
+            ttnn::ccl::worker_detail::generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                writer_kernels[stage],
+                {&device_tensors[stage + 1]},
+                {page_size_bytes},
+                device,
+                cb_packet_size_in_pages, // TODO: get from fabric
+                {worker_cores.at(worker)},
+                writer_cmd_stream,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt
+            );
+        }
+    }
+
+    run_programs(programs, {device});
+
+
+    bool pass = true;
+    constexpr bool enable_check = true;
+    if constexpr (enable_check) {
+        log_info(tt::LogTest, "Reading back outputs");
+        auto input_cpu = device_tensors[0].cpu();
+        auto final_out_cpu = device_tensors.back().cpu();
+
+        auto in_tensor_copyback = tt::tt_metal::owned_buffer::get_as<uint32_t>(input_cpu);
+        auto out_tensor_copyback = tt::tt_metal::owned_buffer::get_as<uint32_t>(final_out_cpu);
+
+        auto in_tensor_data = tt::tt_metal::owned_buffer::get_as<uint32_t>(host_tensors[0]);
+
+        bool input_copyback_check_passed = run_output_check(in_tensor_data, in_tensor_copyback) == Correctness::Correct;
+        TT_FATAL(input_copyback_check_passed, "Input 0 copyback check failed");
+
+        log_info(tt::LogTest, "Comparing outputs");
+
+        pass &= run_output_check(in_tensor_data, out_tensor_copyback) == Correctness::Correct;
+        if (pass) {
+            log_info(tt::LogTest, "Output check passed for output 0");
+        } else {
+            log_error(tt::LogTest, "Output check failed for output 0");
+        }
+    }
+
+    ASSERT_TRUE(pass);
 }

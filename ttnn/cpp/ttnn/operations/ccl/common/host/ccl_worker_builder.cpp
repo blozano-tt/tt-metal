@@ -668,15 +668,20 @@ KernelHandle generate_multi_command_stream_kernel_ct_args(
     std::vector<size_t> const& cb_indices, // TODO: move to RT arg
     std::vector<const Tensor*> const& tensors,
     CoreRangeSet const& worker_core_range,
-    DataMovementConfig datamovement_kernel_config
+    DataMovementConfig datamovement_kernel_config,
+    const size_t num_command_streams
 ) {
+    TT_FATAL(num_command_streams > 0 && num_command_streams <= 2, "Invalid number of command streams: {}. Must be 1 or 2", num_command_streams);
     if (tensors[0]->is_sharded()) {
         datamovement_kernel_config.defines["TENSOR0_SHARDED_MEM_LAYOUT"] = "1";
     }
     if (tensors.size() > 1 && tensors[1]->is_sharded()) {
         datamovement_kernel_config.defines["TENSOR1_SHARDED_MEM_LAYOUT"] = "1";
     }
-    if (tensors.size() == 1) {
+    if (num_command_streams == 1) {
+        TT_FATAL(tensors.size() == 1, "Single command stream kernel must have exactly one tensor");
+        TT_FATAL(cb_indices.size() == 1, "Single command stream kernel must have exactly one cb index");
+
         // single input so we need to disable the second one
         datamovement_kernel_config.defines["SINGLE_INPUT_MODE"] = "1";
     }
@@ -742,20 +747,30 @@ void generate_multi_input_command_stream_kernel_rt_args(
     uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
     CoreRangeSet const& worker_core_range,
     std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream0,
-    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream1,
+    std::optional<std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>> const& ccl_command_stream1,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections
 ) {
+    // TODO: see if we can pull the kernel defines to understand if we built the kernel in single command stream mode
+
     for (size_t i = 0; i < tensors.size(); i++) {
         TT_FATAL(tensors[i] != nullptr, "Tensor at index {} is nullptr", i);
     }
 
     TT_FATAL(tensors.size() > 0 && tensors.size() <= 2, "Size mismatch between tensors and cb_ids");
-    std::array<const std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>*, 2> command_streams = {
-        &ccl_command_stream0, &ccl_command_stream1
-    };
+    std::vector<const std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>*> command_streams = {
+        &ccl_command_stream0};
+    if (ccl_command_stream1.has_value()) {
+        command_streams.push_back(&ccl_command_stream1.value());
+    }
+
     // RT ARGS
-    const size_t num_command_streams = tensors.size();
+    const size_t num_command_streams = 1 + ccl_command_stream1.has_value();
+    TT_FATAL(
+        tensors.size() == num_command_streams,
+        "Current CCL Command Processor kernel only supports a 1-to-1 mapping between command streams and tensors. "
+        "Switching between tensors within a command stream is future work");
+    TT_FATAL(page_sizes.size() == tensors.size(), "Number of page sizes must match with the number of tensors");
     auto command_stream_start_arg_indices = std::vector<size_t>(num_command_streams, 0);
     std::vector<uint32_t> rt_args;
     rt_args.reserve(100);

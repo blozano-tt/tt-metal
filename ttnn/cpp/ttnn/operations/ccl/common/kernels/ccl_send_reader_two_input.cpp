@@ -891,7 +891,7 @@ FORCE_INLINE void try_advance(command_context_t<Addrgen> &cmd_ctx) {
             break;
 
         case ttnn::ccl::cmd::CclCommandCode::ATOMIC_INC:
-                // DPRINT << "Completing atomic_inc command\n";
+                DPRINT << "Completing atomic_inc command\n";
                 cmd_ctx.complete_current_command();
             break;
         case ttnn::ccl::cmd::CclCommandCode::WAIT_VALUE:
@@ -922,7 +922,9 @@ void kernel_main() {
 
     // Load the input tensor spec
     address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
+    #ifndef SINGLE_INPUT_MODE
     address_t tensor_address1 = get_arg_val<address_t>(arg_idx++);
+    #endif
     uint8_t num_commands0 = get_arg_val<address_t>(arg_idx++);
     arg_idx_t command0_start_offset = get_arg_val<address_t>(arg_idx++);
 
@@ -971,6 +973,7 @@ void kernel_main() {
     static_assert(sizeof(command_context_t<decltype(tensor0_addrgen)>) <= 120, "command_context_t is too big");
     uint8_t stream_done_mask = 0;
     #ifndef SINGLE_INPUT_MODE
+    const uint8_t finish_value = 0x3;
     static_assert(sizeof(command_context_t<decltype(tensor1_addrgen)>) <= 120, "command_context_t is too big");
     auto operand_1_cmd_ctx = command_context_t(
         fabric_connection,
@@ -981,6 +984,9 @@ void kernel_main() {
         tensor1_page_size,
         packet_size_in_pages,
         packet_header_buffer_addr1);
+
+    #else
+    const uint8_t finish_value = 0x1;
     #endif
     // DPRINT << "Processing commands\n";
     // while (true) {}
@@ -988,11 +994,7 @@ void kernel_main() {
     if (fabric_connection.is_logically_connected()) {
         fabric_connection.open();
     }
-    while ((stream_done_mask & 0x3) != 0x3) {
-        stream_done_mask |= (operand_0_cmd_ctx.is_complete() & 0x1);
-        #ifndef SINGLE_INPUT_MODE
-        stream_done_mask |= ((operand_1_cmd_ctx.is_complete() & 0x1) << 1);
-        #endif
+    while (stream_done_mask != finish_value) {
         if ((stream_done_mask & 0x1) == 0) {
             if (!operand_0_cmd_ctx.current_command_active()) {
                 DPRINT << "fetch_command0\n";
@@ -1000,6 +1002,7 @@ void kernel_main() {
             };
             try_advance<tensor0_layout, tensor0_page_layout>(operand_0_cmd_ctx);
         }
+        stream_done_mask |= static_cast<uint8_t>(operand_0_cmd_ctx.is_complete());
         #ifndef SINGLE_INPUT_MODE
         if ((stream_done_mask & 0x2) == 0) {
             if (!operand_1_cmd_ctx.current_command_active()) {
@@ -1008,6 +1011,7 @@ void kernel_main() {
             }
             try_advance<tensor1_layout, tensor1_page_layout>(operand_1_cmd_ctx);
         }
+        stream_done_mask |= (static_cast<uint8_t>(operand_1_cmd_ctx.is_complete()) << 1);
         #endif
     }
 

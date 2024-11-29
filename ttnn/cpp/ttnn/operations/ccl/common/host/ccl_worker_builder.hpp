@@ -55,7 +55,7 @@ void generate_multi_input_command_stream_kernel_rt_args(
     uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
     CoreRangeSet const& worker_core_range,
     std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream0,
-    std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand> const& ccl_command_stream1,
+    std::optional<std::vector<ttnn::ccl::cmd::CclHostLowLevelWorkerCommand>> const& ccl_command_stream1,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
     std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections
 );
@@ -83,7 +83,8 @@ KernelHandle generate_multi_command_stream_kernel_ct_args(
     std::vector<size_t> const& cb_indices,
     std::vector<const Tensor*> const& tensors,
     CoreRangeSet const& worker_core_range,
-    DataMovementConfig datamovement_kernel_config
+    DataMovementConfig datamovement_kernel_config,
+    const size_t num_command_streams = 2
 );
 
 // Maybe not the right place for this - re-evaluate
