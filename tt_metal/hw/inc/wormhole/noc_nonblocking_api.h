@@ -53,38 +53,41 @@ extern uint32_t noc_nonposted_writes_acked[NUM_NOCS];
 extern uint32_t noc_nonposted_atomics_acked[NUM_NOCS];
 extern uint32_t noc_posted_writes_num_issued[NUM_NOCS];
 
-#define   STREAM_NONPOSTED_WR_ACK_RECEIVED   STREAM_REMOTE_SRC_REG_INDEX
+#define NONPOSTED_WR_ACK_RECEIVED 2
 
-const uint32_t OPERAND_BRISC_NOC0_STREAM = 0;
-const uint32_t OPERAND_BRISC_NOC1_STREAM = 1;
-const uint32_t OPERAND_NCRISC_NOC0_STREAM = 2;
-const uint32_t OPERAND_NCRISC_NOC1_STREAM = 3;
+#define BRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED MEM_NOC_COUNTER_BASE
+#define BRISC_NOC1_NONPOSTED_WR_ACK_RECEIVED (BRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED + MEM_NOC_COUNTER_SIZE)
+#define NCRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED (BRISC_NOC1_NONPOSTED_WR_ACK_RECEIVED + MEM_NOC_COUNTER_SIZE)
+#define NCRISC_NOC1_NONPOSTED_WR_ACK_RECEIVED (NCRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED + MEM_NOC_COUNTER_SIZE)
 
-template<uint32_t risc_type>
-inline __attribute__((always_inline)) uint32_t get_stream_index(uint32_t noc) {
-  if constexpr (risc_type == static_cast<std::underlying_type_t<TensixProcessorTypes>>(TensixProcessorTypes::DM0)) {
-    return noc == 0 ? OPERAND_BRISC_NOC0_STREAM : OPERAND_BRISC_NOC1_STREAM;
-  } else {
-    return noc == 0 ? OPERAND_NCRISC_NOC0_STREAM : OPERAND_NCRISC_NOC1_STREAM;
-  }
+template <uint32_t risc_type>
+inline __attribute__((always_inline)) uint32_t get_noc_counter_address(uint32_t noc) {
+    if constexpr (
+        risc_type == static_cast<std::underlying_type_t<TensixProcessorTypes>>(TensixProcessorTypes::DM0)) {  // BRISC
+        return noc == 0 ? BRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED : BRISC_NOC1_NONPOSTED_WR_ACK_RECEIVED;
+    } else {
+        return noc == 0 ? NCRISC_NOC0_NONPOSTED_WR_ACK_RECEIVED : NCRISC_NOC1_NONPOSTED_WR_ACK_RECEIVED;
+    }
 }
 
 // noc_nonposted_writes_acked
-template<uint32_t risc_type>
+template <uint32_t risc_type>
 inline __attribute__((always_inline)) uint32_t get_noc_nonposted_writes_acked(uint32_t noc) {
-  return NOC_STREAM_READ_REG(get_stream_index<risc_type>(noc), STREAM_NONPOSTED_WR_ACK_RECEIVED);
+    uint32_t counter_addr = get_noc_counter_address<risc_type>(noc);
+    return NOC_READ_REG(counter_addr);
 }
 
-template<uint32_t risc_type>
+template <uint32_t risc_type>
 inline __attribute__((always_inline)) void inc_noc_nonposted_writes_acked(uint32_t noc, uint32_t inc = 1) {
-  uint32_t stream_id = get_stream_index<risc_type>(noc);
-  uint32_t val = NOC_STREAM_READ_REG(stream_id, STREAM_NONPOSTED_WR_ACK_RECEIVED) + inc;
-  NOC_STREAM_WRITE_REG(stream_id, STREAM_NONPOSTED_WR_ACK_RECEIVED, val);
+    uint32_t counter_addr = get_noc_counter_address<risc_type>(noc);
+    uint32_t val = NOC_READ_REG(counter_addr) + inc;
+    NOC_WRITE_REG(counter_addr, val);
 }
 
-template<uint32_t risc_type>
+template <uint32_t risc_type>
 inline __attribute__((always_inline)) void set_noc_nonposted_writes_acked(uint32_t noc, uint32_t val) {
-  NOC_STREAM_WRITE_REG(get_stream_index<risc_type>(noc), STREAM_NONPOSTED_WR_ACK_RECEIVED, val);
+    uint32_t counter_addr = get_noc_counter_address<risc_type>(noc);
+    NOC_WRITE_REG(counter_addr, val);
 }
 
 inline __attribute__((always_inline)) void NOC_CMD_BUF_WRITE_REG(
