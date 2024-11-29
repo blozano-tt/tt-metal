@@ -599,6 +599,20 @@ Tensor ExecuteUnaryCompositeClamp::invoke(
         output_memory_config);
 }
 
+Tensor ExecuteUnaryCompositeBatchNorm2d::invoke(
+    const Tensor& input_tensor,
+    const float eps,
+    const float momentum,
+    std::optional<Tensor> running_mean,
+    std::optional<Tensor> running_var,
+    const std::optional<float> weight,
+    const std::optional<float> bias,
+    const bool training,
+    const std::optional<MemoryConfig>& output_mem_config) {
+    auto output_memory_config = output_mem_config.value_or(input_tensor.memory_config());
+    return full_like(input_tensor, 1.0f);
+}
+
 // hardtanh
 Tensor _hardtanh(
     const Tensor& a,
