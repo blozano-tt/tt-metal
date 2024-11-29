@@ -44,7 +44,7 @@ void kernel_main() {
     }
     noc_async_write_barrier(noc_index);
     // DPRINT << "B" <<ENDL();
-    // noc_async_write_barrier(1-noc_index);
+    noc_async_write_barrier(1-noc_index);
     // DPRINT << "write done" <<ENDL();
 
 }

@@ -26,7 +26,7 @@ using namespace tt::test_utils;
 using namespace tt::test_utils::df;
 
 TEST_F(DeviceSingleCardFastSlowDispatchFixture, TestDynamicNoCAsyncWriteProgram) {
-    uint32_t NUM_PROGRAMS = 1;
+    uint32_t NUM_PROGRAMS = 10;
     uint32_t MAX_LOOP = 123456789;
     uint32_t page_size = 1024;
 
