@@ -31,6 +31,7 @@
 #include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <random>
@@ -478,7 +479,7 @@ bool RunLoopbackTest(
 void generate_multi_input_test_worker_reader_kernel(
     Program& program,
     std::vector<size_t> const& cb_indices,
-    std::vector<const Tensor*> const& tensors,
+    std::vector<Tensor*> const& tensors,
     Device* device,
     uint32_t page_size,
     CoreRangeSet const& worker_core_range,
@@ -1843,7 +1844,26 @@ TEST(WorkerCclCommandProcessingKernelFabricMulticastMode, MultiInputReader_lotsP
 
 
 
-TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly) {
+bool RunPipelinedWorkersTest(
+
+    ttnn::Shape tensor_shape,
+    const size_t split_dim,
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    const size_t num_stages,
+    std::vector<size_t> num_workers_per_stage,
+    const size_t slices_per_stage,
+    const tt::DataFormat data_format,
+    const size_t page_size_bytes,
+    const size_t cb_packet_size_in_pages,
+    const size_t num_packets_per_cb,
+    auto layout,
+
+    std::vector<std::vector<size_t>> worker_chunk_read_order,
+    std::vector<MemoryConfig> mem_configs)
+{
+    auto logical_shape = tensor_shape.logical_shape();
+    auto const cb_index = tt::CB::c_in0;
 
     auto programs = std::vector<Program>(1);
     Program &program = programs[0];
@@ -1858,33 +1878,6 @@ TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataR
     // HOWEVER. the reader will be programmed to read the chunks in a different order than they were written, this way
     // we can identify synchronization related bugs (e.g. if sender semaphore increments before writes flush)
 
-    ttnn::Shape tensor_shape = {1, 1, 64, 16384};
-    auto logical_shape = tensor_shape.logical_shape();
-    const size_t split_dim = 3;
-
-    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
-    constexpr size_t num_stages = 4;
-    std::array<size_t, num_stages> num_workers_per_stage = {
-        1, 1, 1, 1};
-    const size_t slices_per_stage = 4;
-    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
-    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
-    const size_t cb_packet_size_in_pages = 4;
-    const size_t num_packets_per_cb = 4;
-    auto layout = Layout::TILE;
-
-    std::vector<std::vector<size_t>> worker_chunk_read_order = {
-        {0,1,2,3}, // first input
-        {3,2,1,0}, // read in reverse order
-        {2,0,3,1}, // read in non-sequential order
-        {1,2,3,0}  // read in non-sequential order
-    };
-    std::vector<MemoryConfig> mem_configs;
-    mem_configs.reserve(num_stages + 1);
-    for (size_t i = 0; i < num_stages + 1; ++i) {
-        mem_configs.push_back(MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM));
-    }
-    auto const cb_index = tt::CB::c_in0;
 
     ///// PROMOTE EVERYTHING ABOVE HERE TO ARGUMENTS TO THIS CODE WHICH WILL EVENTUALLY BECOME A FUNCTION
     TT_FATAL(num_workers_per_stage.size() == num_stages, "Must have a read order for each stage");
@@ -1908,7 +1901,7 @@ TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataR
     }
 
     // Allocate the tensors - pull to function
-    constexpr size_t num_tensors = num_stages + 1;
+    const size_t num_tensors = num_stages + 1;
     std::vector<Tensor> host_tensors;
     std::vector<Tensor> device_tensors;
     host_tensors.reserve(num_tensors);
@@ -1918,6 +1911,7 @@ TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataR
     for (size_t i = 1; i < num_tensors; ++i) {
         host_tensors.push_back(ttnn::numpy::ones(tensor_shape.value, DataType::UINT32, layout).reshape(tensor_shape));
     }
+    TT_FATAL(mem_configs.size() == num_tensors, "Must have a memory config for each tensor");
     for (size_t i = 0; i < num_tensors; i++) {
         host_tensors[i].set_tensor_spec(tensor_specs[i]);
         device_tensors.push_back(host_tensors[i].to(device, mem_configs[i]));
@@ -1995,9 +1989,9 @@ TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataR
     per_stage_worker_reader_tensor_slices.reserve(num_tensors);
     per_stage_worker_writer_tensor_slices.reserve(num_tensors);
     for (size_t stage = 0; stage < num_stages; stage++) {
-        per_stage_worker_reader_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], split_dim, tensor_slices[stage]));
+        per_stage_worker_reader_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], tensor_slices[stage]));
         // We could compute this once and reuse it but I am generating it twice so I can have size mismatches
-        per_stage_worker_writer_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], split_dim, tensor_slices[stage + 1]));
+        per_stage_worker_writer_tensor_slices.push_back(ttnn::ccl::cmd::builder::split_tensor_slices_across_workers_page_aligned(num_workers_per_stage[stage], tensor_slices[stage + 1]));
         TT_FATAL(per_stage_worker_reader_tensor_slices.back().size() == num_workers_per_stage[stage], "Mismatch in tensor slices. Got {} but expected {}", per_stage_worker_reader_tensor_slices.back().size(), num_workers_per_stage[stage]);
         TT_FATAL(per_stage_worker_writer_tensor_slices.back().size() == num_workers_per_stage[stage], "Mismatch in tensor slices. Got {} but expected {}", per_stage_worker_writer_tensor_slices.back().size(), num_workers_per_stage[stage]);
     }
@@ -2117,5 +2111,276 @@ TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataR
         }
     }
 
+    for (auto &ht : host_tensors) {
+        ht.deallocate();
+    }
+    for (auto &dt : device_tensors) {
+        dt.deallocate();
+    }
+
+    return pass;
+}
+
+
+TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly0) {
+    ttnn::Shape tensor_shape = {1, 1, 64, 16384};
+    auto logical_shape = tensor_shape.logical_shape();
+    const size_t split_dim = 3;
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    constexpr size_t num_stages = 4;
+    const size_t slices_per_stage = 4;
+    const size_t cb_packet_size_in_pages = 4;
+    const size_t num_packets_per_cb = 4;
+    auto layout = Layout::TILE;
+    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
+    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
+    std::vector<size_t> num_workers_per_stage = {1, 1, 1, 1};
+
+    std::vector<std::vector<size_t>> worker_chunk_read_order = {
+        {0, 1, 2, 3},  // first input
+        {3, 2, 1, 0},  // read in reverse order
+        {2, 0, 3, 1},  // read in non-sequential order
+        {1, 2, 3, 0}   // read in non-sequential order
+    };
+    std::vector<MemoryConfig> mem_configs {
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+    };
+
+    auto pass = RunPipelinedWorkersTest(
+
+        tensor_shape,
+        split_dim,
+
+        // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+        num_stages,
+        num_workers_per_stage,
+        slices_per_stage,
+        data_format,
+        page_size_bytes,
+        cb_packet_size_in_pages,
+        num_packets_per_cb,
+        layout,
+
+        worker_chunk_read_order,
+        mem_configs);
+
     ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly1) {
+    ttnn::Shape tensor_shape = {1, 1, 64, 128};
+    auto logical_shape = tensor_shape.logical_shape();
+    const size_t split_dim = 3;
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    constexpr size_t num_stages = 4;
+    const size_t slices_per_stage = 4;
+    const size_t cb_packet_size_in_pages = 4;
+    const size_t num_packets_per_cb = 4;
+    auto layout = Layout::TILE;
+    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
+    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
+    std::vector<size_t> num_workers_per_stage = {1, 1, 1, 1};
+
+    std::vector<std::vector<size_t>> worker_chunk_read_order = {
+        {0, 1, 2, 3},  // first input
+        {3, 2, 1, 0},  // read in reverse order
+        {2, 0, 3, 1},  // read in non-sequential order
+        {1, 2, 3, 0}   // read in non-sequential order
+    };
+    std::vector<MemoryConfig> mem_configs {
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+    };
+
+    auto pass = RunPipelinedWorkersTest(
+
+        tensor_shape,
+        split_dim,
+
+        // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+        num_stages,
+        num_workers_per_stage,
+        slices_per_stage,
+        data_format,
+        page_size_bytes,
+        cb_packet_size_in_pages,
+        num_packets_per_cb,
+        layout,
+
+        worker_chunk_read_order,
+        mem_configs);
+
+    ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernels, ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly2) {
+    ttnn::Shape tensor_shape = {1, 1, 64, 8192};
+    auto logical_shape = tensor_shape.logical_shape();
+    const size_t split_dim = 3;
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    constexpr size_t num_stages = 4;
+    const size_t slices_per_stage = 2;
+    const size_t cb_packet_size_in_pages = 4;
+    const size_t num_packets_per_cb = 4;
+    auto layout = Layout::TILE;
+    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
+    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
+    std::vector<size_t> num_workers_per_stage = {1, 1, 1, 1};
+
+    std::vector<std::vector<size_t>> worker_chunk_read_order = {
+        {0, 1},  // first input
+        {1,0},  // read in reverse order
+        {1, 0},  // read in non-sequential order
+        {0,1}   // read in non-sequential order
+    };
+    std::vector<MemoryConfig> mem_configs {
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+    };
+
+    auto pass = RunPipelinedWorkersTest(
+
+        tensor_shape,
+        split_dim,
+
+        // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+        num_stages,
+        num_workers_per_stage,
+        slices_per_stage,
+        data_format,
+        page_size_bytes,
+        cb_packet_size_in_pages,
+        num_packets_per_cb,
+        layout,
+
+        worker_chunk_read_order,
+        mem_configs);
+
+    ASSERT_TRUE(pass);
+}
+TEST(WorkerCclCommandProcessingKernels, DISABLED_ChainOfCommandProcessorsWithVaryingDataReadOrders_LocalOnly_SmallSweep) {
+
+    std::vector<ttnn::Shape> tensor_shapes = {
+        {1, 1, 64, 8192},
+        {1, 4, 64, 768},
+        {4, 1, 64, 768},
+        {4, 4, 64, 768},
+        {1, 1, 64, 768},
+        {5, 3, 64, 768}
+    };
+
+    const size_t split_dim = 3;
+
+    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+    constexpr size_t num_stages = 4;
+    const std::vector<size_t> slices_per_stage_sweep = {2,3,4};
+    const size_t cb_packet_size_in_pages = 4;
+    const size_t num_packets_per_cb = 4;
+    auto layout = Layout::TILE;
+    const tt::DataFormat data_format = tt::DataFormat::RawUInt32;
+    const size_t page_size_bytes = tile_size(DataFormat::RawUInt32);
+    std::vector<std::vector<size_t>> num_workers_per_stage_sweep = {
+        {1, 1, 1, 1},
+        {2, 2, 2, 2},
+        {3, 3, 3, 3},
+        {4, 4, 4, 4}
+    };
+
+    std::vector<std::vector<std::vector<size_t>>> worker_chunk_read_order = {
+        {{}},
+        {
+            {0},
+            {0},
+            {0},
+            {0},
+        },
+        {
+            {0,1},
+            {1,0},
+            {1,0},
+            {0,1},
+        },
+        {
+            {2,0,1},
+            {1,0,2},
+            {0,1,2},
+            {2,1,0},
+        },
+        {
+            {0, 1, 2, 3},  // first input
+            {3, 2, 1, 0},  // read in reverse order
+            {2, 0, 3, 1},  // read in non-sequential order
+            {1, 2, 3, 0}   // read in non-sequential order
+        }
+    };
+    std::vector<std::vector<MemoryConfig>> mem_configs_sweep =
+    {
+        {
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+        },
+        {
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)
+        },
+        {
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+        },
+        {
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1),
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)
+        },
+    };
+
+    for (auto &tensor_shape : tensor_shapes) {
+    for (auto &num_workers_per_stage : num_workers_per_stage_sweep) {
+    for (size_t slices_per_stage : slices_per_stage_sweep) {
+    for (auto &mem_configs : mem_configs_sweep) {
+        log_info(tt::LogTest, "tensor shape {} and workers stage {} slices_per_stage {}", tensor_shape, num_workers_per_stage, slices_per_stage);
+                auto pass = RunPipelinedWorkersTest(
+
+                    tensor_shape,
+                    split_dim,
+
+                    // In this test we will have n stages with anywhere from 1 to 8 workers per stage (this will be configurable)
+                    num_stages,
+                    num_workers_per_stage,
+                    slices_per_stage,
+                    data_format,
+                    page_size_bytes,
+                    cb_packet_size_in_pages,
+                    num_packets_per_cb,
+                    layout,
+
+                    worker_chunk_read_order[slices_per_stage],
+                    mem_configs);
+
+                ASSERT_TRUE(pass);
+            }
+        }
+    }}
 }

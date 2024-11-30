@@ -229,8 +229,6 @@ Tensor all_gather_v2(
             const std::vector<std::optional<const Tensor>>& optional_input_tensors,
             const std::vector<std::optional<Tensor>>& optional_output_tensors) mutable -> std::vector<Tensor> {
 
-
-
             const auto& input_device_tensor = input_tensors.at(0);
 
             const auto coordinate = mesh_view->find_device(input_device_tensor.device()->id());

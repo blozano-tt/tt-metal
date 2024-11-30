@@ -6,6 +6,7 @@
 #include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_host_commands.hpp"
 
 #include <variant>
+#include "ttnn/operations/ccl/common/uops/ccl_command.hpp"
 namespace ttnn::ccl::cmd {
 
 // This file defines commands that are resolved on a per worker level. This is the lowest level of
@@ -157,6 +158,45 @@ CclHostLowLevelWorkerCommand local_chip_noc_semaphore_inc(
         ttnn::ccl::cmd::CclCommandAddrSemaphoreId{semaphore_id},
         ttnn::ccl::cmd::CclCommandCoreDescriptorType::NOC_XY,
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY{dest_noc0_x, dest_noc0_y},
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
+        ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
+}
+
+[[nodiscard]] CclHostLowLevelWorkerCommand fabric_unicast_semaphore_inc_mcast(
+    CclCommandAddrSemaphoreId const& semaphore_dest_args,
+    CclCommandAtomicInc const& increment_args,
+    CclCommandCoreDescriptorTypeMcast const& mcast_spec,
+    UnicastCommandDestArgs const& unicast_args) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::ATOMIC_INC,
+        increment_args,
+        // src
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        // dest
+        ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID,
+        semaphore_dest_args,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::RECTANGLE,
+        mcast_spec,
+        ttnn::ccl::cmd::CclCommandDestType::CHIP_UNICAST,
+        ttnn::ccl::cmd::UnicastCommandDestArgs(unicast_args));
+}
+
+[[nodiscard]] CclHostLowLevelWorkerCommand local_chip_semaphore_inc_mcast(
+    CclCommandAddrSemaphoreId const& semaphore_dest_args,
+    CclCommandAtomicInc const& increment_args,
+    CclCommandCoreDescriptorTypeMcast const& mcast_spec) {
+    return CclHostLowLevelWorkerCommand(
+        CclCommandCode::ATOMIC_INC,
+        increment_args,
+        // src
+        ttnn::ccl::cmd::CclCommandAddrType::NONE,
+        ttnn::ccl::cmd::CclCommandAddrNone(),
+        // dest
+        ttnn::ccl::cmd::CclCommandAddrType::SEMAPHORE_ID,
+        semaphore_dest_args,
+        ttnn::ccl::cmd::CclCommandCoreDescriptorType::RECTANGLE,
+        mcast_spec,
         ttnn::ccl::cmd::CclCommandDestType::CHIP_LOCAL_ONLY,
         ttnn::ccl::cmd::LocalOnlyCommandDestArgs());
 }

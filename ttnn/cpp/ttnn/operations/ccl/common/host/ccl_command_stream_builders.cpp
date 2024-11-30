@@ -20,6 +20,9 @@ std::vector<ttnn::ccl::v2::TensorSlice> generate_tensor_slices(
     return compute_page_aligned_slices(num_slices, tensor, split_dim);
 }
 
+ttnn::ccl::v2::TensorSlice convert_to_whole_tensor_slice(const Tensor& tensor) {
+    return compute_page_aligned_slices(1, tensor, 0).at(0);
+}
 
 // TENSOR MANIP
 // Pairs of slice size and slice offset
@@ -54,7 +57,7 @@ std::vector<std::pair<size_t, size_t>> compute_evenly_split_sizes(size_t size, s
 
 // // Outer vector = per worker command stream, inner vector = commands
 std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> split_tensor_slices_across_workers_page_aligned(
-    size_t num_workers, size_t split_dim, std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices) {
+    size_t num_workers, std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices) {
     TT_FATAL(tensor_slices.size() > 0, "Number of slices must be greater than 0");
     // not split up across workers yet
 
@@ -119,6 +122,7 @@ std::vector<ttnn::ccl::v2::TensorSlice> split_tensor_slice_across_workers_wrappe
     return worker_slices;
 }
 
+
 // Assumed that the tensor_slice shape is in terms of pages, not elements
 std::vector<ttnn::ccl::v2::TensorSlice> compute_page_aligned_slices(
     size_t const num_slices, const Tensor& input_tensor, size_t split_dim) {
@@ -150,6 +154,13 @@ std::vector<ttnn::ccl::v2::TensorSlice> compute_page_aligned_slices(
 
     return tensor_slices;
 }
+
+std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> generate_worker_tensor_slices(
+    const size_t num_slices, const Tensor& tensor, const size_t num_workers, size_t split_dim) {
+    auto tensor_slices = compute_page_aligned_slices(num_slices, tensor, split_dim);
+    return split_tensor_slices_across_workers_page_aligned(num_workers, tensor_slices);
+}
+
 
 
 };

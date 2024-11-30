@@ -46,17 +46,17 @@ constexpr std::size_t round_up(std::size_t a, std::size_t multiple) {
 // for CclCommandStreamTensorToCB and CclCommandStreamCBToTensor
 using CclCommandStreamTensorSlice = v2::TensorSlice;
 struct CclCommandWaitValue {
-    uint32_t target_value;
+    uint32_t target_value = 0;
 };
 struct CclCommandAtomicInc {
-    uint32_t value;
-    uint32_t wrap_value;
+    uint32_t value = 1;
+    uint32_t wrap_value = std::numeric_limits<uint32_t>::max();
 };
 struct CclCommandInlineReadWrite {
-    uint32_t value;
+    uint32_t value = 0;
 };
 struct CclCommandReadWrite {
-    uint32_t size_bytes;
+    uint32_t size_bytes = 0;
 };
 using CclCommandArgs = std::variant<CclCommandStreamTensorSlice, CclCommandWaitValue, CclCommandAtomicInc, CclCommandInlineReadWrite, CclCommandReadWrite>;
 
@@ -421,21 +421,21 @@ struct CclCommandCoreDescriptorTypeNocXY {
     uint8_t y;
 };
 // unused atm
-struct CclCommandCoreDescriptorTypeRectangle {
+struct CclCommandCoreDescriptorTypeMcast {
     uint32_t to_uint32() const {
         uint32_t value = 0;
-        value |= (corner_x << 0);
-        value |= (corner_y << 8);
-        value |= (width << 16);
-        value |= (height << 24);
+        value |= (noc0_start_x << 0);
+        value |= (noc0_start_y << 8);
+        value |= (noc0_end_x << 16);
+        value |= (noc0_end_y << 24);
         return value;
     }
-    uint8_t corner_x;
-    uint8_t corner_y;
-    uint8_t width;
-    uint8_t height;
+    uint8_t noc0_start_x;
+    uint8_t noc0_start_y;
+    uint8_t noc0_end_x;
+    uint8_t noc0_end_y;
 };
-using CclCommandCoreDescriptorArgs = std::variant<CclCommandCoreDescriptorTypeAddrgen, CclCommandCoreDescriptorTypeLocal, CclCommandCoreDescriptorTypeNocXY, CclCommandCoreDescriptorTypeRectangle>;
+using CclCommandCoreDescriptorArgs = std::variant<CclCommandCoreDescriptorTypeAddrgen, CclCommandCoreDescriptorTypeLocal, CclCommandCoreDescriptorTypeNocXY, CclCommandCoreDescriptorTypeMcast>;
 
 // A command is composed of one or more arguments
 // This enum specifies the high level command

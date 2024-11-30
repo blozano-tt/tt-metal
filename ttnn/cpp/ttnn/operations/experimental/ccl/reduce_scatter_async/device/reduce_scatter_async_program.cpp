@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 ///
 
-
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
+#include <array>
 #include <ranges>
+#include "common/core_coord.hpp"
+#include "common/math.hpp"
+#include "device/device.hpp"
 #include "kernels/kernel_types.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/erisc_datamover_builder.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
@@ -19,16 +23,27 @@
 // For reduction op
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_host_types.hpp"
+#include "ttnn/operations/ccl/common/uops/ccl_host_commands.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_types.hpp"
 #include "ttnn/operations/eltwise/binary/common/binary_op_utils.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/common/uops/ccl_command.hpp"
 #include "ttnn/cpp/ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
+#include "ttnn/cpp/ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
+
 namespace ttnn::experimental::ccl::reduce_scatter_detail {
 
 using ttnn::ccl::Shape4D;
 using ttnn::ccl::cmd::CclCommandTensor;
+
+enum LineDirection { FORWARD, BACKWARD };
+static_assert(
+    static_cast<size_t>(LineDirection::FORWARD) ==
+    static_cast<size_t>(ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD));
+static_assert(
+    static_cast<size_t>(LineDirection::BACKWARD) ==
+    static_cast<size_t>(ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD));
 
 // TODO: promote to header
 
@@ -40,24 +55,116 @@ struct ReduceScatterCircularBuffers {
 };
 
 struct CircularBufferSpec {
-    size_t cb_size;
-    size_t page_size;
-    uint32_t cb_index;
-    tt::DataFormat df;
+    size_t cb_size = 0;
+    size_t page_size = 0;
+    uint32_t cb_index = 0;
+    tt::DataFormat df = tt::DataFormat::Invalid;
 };
 
-ReduceScatterCircularBuffers create_worker_circular_buffers(
+struct ReduceScatterKernelHandles {
+    KernelHandle reader = -1;
+    KernelHandle math = -1;
+    KernelHandle writer = -1;
+};
+
+struct TensorSyncSpec {
+    static constexpr int UNINITIALIZED_DEST_NOC = -1;
+    // always equal to number of slices for now
+    std::vector<uint32_t> semaphore_ids;
+    std::vector<size_t> completion_target_value_per_semaphore;
+
+    int dest_noc0_x_start = UNINITIALIZED_DEST_NOC;
+    int dest_noc0_y_start = UNINITIALIZED_DEST_NOC;
+    int dest_noc0_x_end = UNINITIALIZED_DEST_NOC;
+    int dest_noc0_y_end = UNINITIALIZED_DEST_NOC;
+
+    int get_dest_noc0_x_start() const {
+        TT_FATAL(
+            dest_noc0_x_start != UNINITIALIZED_DEST_NOC,
+            "Trying to access uninitialized value dest_noc0_x_start in TensorSyncSpec");
+        return dest_noc0_x_start;
+    }
+    int get_dest_noc0_y_start() const {
+        TT_FATAL(
+            dest_noc0_y_start != UNINITIALIZED_DEST_NOC,
+            "Trying to access uninitialized value dest_noc0_y_start in TensorSyncSpec");
+        return dest_noc0_x_start;
+    }
+    int get_dest_noc0_x_end() const {
+        TT_FATAL(
+            dest_noc0_x_end != UNINITIALIZED_DEST_NOC,
+            "Trying to access uninitialized value dest_noc0_x_end in TensorSyncSpec");
+        return dest_noc0_x_start;
+    }
+    int get_dest_noc0_y_end() const {
+        TT_FATAL(
+            dest_noc0_y_end != UNINITIALIZED_DEST_NOC,
+            "Trying to access uninitialized value dest_noc0_y_end in TensorSyncSpec");
+        return dest_noc0_x_start;
+    }
+
+    ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast get_dest_mcast_spec() const {
+        return ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast{
+            static_cast<uint32_t>(dest_noc0_x_start),
+            static_cast<uint32_t>(dest_noc0_y_start),
+            static_cast<uint32_t>(dest_noc0_x_end),
+            static_cast<uint32_t>(dest_noc0_y_end)};
+    }
+
+    size_t num_semaphores() const { return semaphore_ids.size(); }
+
+    uint32_t get_slice_semaphore(size_t slice_index) const {
+        TT_FATAL(
+            slice_index < semaphore_ids.size(),
+            "Internal error. Requested semaphore id for slice index that does not exist");
+        return semaphore_ids.at(slice_index);
+    }
+};
+
+struct WorkerCoreBundle {
+    CoreRangeSet all_worker_cores;
+    CoreRangeSet final_reducers;
+    std::array<CoreRangeSet, 2> partial_reducers;
+};
+
+struct ProgramTensorsBundle {
+    Tensor* input_tensor = nullptr;
+    std::optional<TensorSyncSpec> input_tensor_sync;
+    Tensor* local_output_tensor = nullptr;
+    std::optional<TensorSyncSpec> local_output_sync;
+    std::array<Tensor*, 2> input_tensor_from_remote = {nullptr, nullptr};
+    std::array<TensorSyncSpec, 2> input_tensor_from_remote_sync;
+    std::array<Tensor*, 2> remote_output = {nullptr, nullptr};
+    std::array<TensorSyncSpec, 2> remote_output_sync;
+    std::array<Tensor*, 2> local_output_partial = {nullptr, nullptr};
+    std::array<TensorSyncSpec, 2> local_output_partial_sync;
+
+    static Tensor* build_handle(Tensor &tensor) {
+        return &tensor;
+    }
+    static Tensor* build_handle(std::optional<Tensor> &tensor) {
+        return tensor.has_value() ? &tensor.value() : nullptr;
+    }
+
+};
+
+static ReduceScatterCircularBuffers create_worker_circular_buffers(
     tt::tt_metal::Program& program,
     CoreRangeSet const& worker_core_range,
     CircularBufferSpec const& shortcut_cb_spec,
     CircularBufferSpec const& reader_to_math_cb_spec,
     CircularBufferSpec const& math_to_writer_cb_spec) {
+    TT_FATAL(
+        shortcut_cb_spec.cb_size % shortcut_cb_spec.page_size == 0,
+        "Shortcut circular buffer size must be a multiple of the page size");
+    TT_FATAL(
+        reader_to_math_cb_spec.cb_size % reader_to_math_cb_spec.page_size == 0,
+        "Reader to math circular buffer size must be a multiple of the page size");
+    TT_FATAL(
+        math_to_writer_cb_spec.cb_size % math_to_writer_cb_spec.page_size == 0,
+        "Math to writer circular buffer size must be a multiple of the page size");
 
-    TT_FATAL(shortcut_cb_spec.cb_size % shortcut_cb_spec.page_size == 0, "Shortcut circular buffer size must be a multiple of the page size");
-    TT_FATAL(reader_to_math_cb_spec.cb_size % reader_to_math_cb_spec.page_size == 0, "Reader to math circular buffer size must be a multiple of the page size");
-    TT_FATAL(math_to_writer_cb_spec.cb_size % math_to_writer_cb_spec.page_size == 0, "Math to writer circular buffer size must be a multiple of the page size");
-
-    auto generate_circular_buffer = [&program, &worker_core_range](CircularBufferSpec const& cb_spec) -> CBHandle{
+    auto generate_circular_buffer = [&program, &worker_core_range](CircularBufferSpec const& cb_spec) -> CBHandle {
         tt::tt_metal::CircularBufferConfig cb_config =
             tt::tt_metal::CircularBufferConfig(cb_spec.cb_size, {{cb_spec.cb_index, cb_spec.df}})
                 .set_page_size(cb_spec.cb_index, cb_spec.page_size);
@@ -69,11 +176,10 @@ ReduceScatterCircularBuffers create_worker_circular_buffers(
         generate_circular_buffer(shortcut_cb_spec),
         generate_circular_buffer(reader_to_math_cb_spec),
         generate_circular_buffer(reader_to_math_cb_spec),
-        generate_circular_buffer(math_to_writer_cb_spec)
-    };
+        generate_circular_buffer(math_to_writer_cb_spec)};
 }
 
-ReduceScatterCircularBuffers create_worker_circular_buffers(
+static ReduceScatterCircularBuffers create_worker_circular_buffers(
     tt::tt_metal::Program& program,
     CoreRangeSet const& worker_core_range,
     size_t fabric_buffer_size_pages,
@@ -82,56 +188,108 @@ ReduceScatterCircularBuffers create_worker_circular_buffers(
     return create_worker_circular_buffers(
         program,
         worker_core_range,
-        CircularBufferSpec{buffer_depth_multiplier * fabric_buffer_size_pages * page_size, page_size, tt::CB::c_in0, tt::DataFormat::Float32},
-        CircularBufferSpec{buffer_depth_multiplier * fabric_buffer_size_pages * page_size, page_size, tt::CB::c_in0, tt::DataFormat::Float32},
-        CircularBufferSpec{buffer_depth_multiplier * fabric_buffer_size_pages * page_size, page_size, tt::CB::c_in0, tt::DataFormat::Float32});
-
+        CircularBufferSpec{
+            buffer_depth_multiplier * fabric_buffer_size_pages * page_size,
+            page_size,
+            tt::CB::c_in0,
+            tt::DataFormat::Float32},
+        CircularBufferSpec{
+            buffer_depth_multiplier * fabric_buffer_size_pages * page_size,
+            page_size,
+            tt::CB::c_in0,
+            tt::DataFormat::Float32},
+        CircularBufferSpec{
+            buffer_depth_multiplier * fabric_buffer_size_pages * page_size,
+            page_size,
+            tt::CB::c_in0,
+            tt::DataFormat::Float32});
 }
 
+template <typename T>
+static std::vector<T> vslice(std::vector<T> const& vec, std::size_t start, std::size_t end_inclusive) {
+    assert(end_inclusive < vec.size());
+    assert(start < vec.size());
+    std::vector<T> output;
+    if (start > end_inclusive) {
+        size_t n_elem = start - end_inclusive + 1;
+        output.reserve(n_elem);
+        return std::vector<T>(
+            vec.rbegin() + (vec.size() - 1 - start), vec.rbegin() + (vec.size() - 1 - start + n_elem));
 
+    } else {
+        output.reserve(end_inclusive - start + 1);
+        return std::vector<T>(vec.begin() + start, vec.begin() + end_inclusive + 1);
+    }
+}
 
 class LineTopology {
-   public:
-    LineTopology(
-        size_t line_size,
-        size_t line_index) : _line_size(line_size), _line_index(line_index) {}
+public:
+    LineTopology(size_t line_size, size_t line_index) : _line_size(line_size), _line_index(line_index) {}
 
-    bool is_first_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction direction) const {
-        if (direction == ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD) {
+    bool is_first_device_in_line(LineDirection direction) const {
+        if (direction == LineDirection::FORWARD) {
             return _line_index == 0;
         } else {
-            TT_ASSERT(direction == ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD);
+            TT_ASSERT(direction == LineDirection::BACKWARD);
             return _line_index == _line_size - 1;
         }
     }
-    bool is_last_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction direction) const {
-        if (direction == ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD) {
+    bool is_last_device_in_line(LineDirection direction) const {
+        if (direction == LineDirection::BACKWARD) {
             return _line_index == 0;
         } else {
-            TT_ASSERT(direction == ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD);
+            TT_ASSERT(direction == LineDirection::FORWARD);
             return _line_index == _line_size - 1;
         }
     }
 
-    bool is_at_end_of_line() const {
-        return _line_index == 0 || _line_index == _line_size - 1;
-    }
+    bool is_at_end_of_line() const { return _line_index == 0 || _line_index == _line_size - 1; }
 
-    size_t line_size() const {
-        return _line_size;
-    }
+    size_t line_size() const { return _line_size; }
 
-    size_t line_index() const {
-        return _line_index;
-    }
+    size_t line_index() const { return _line_index; }
 
-    ttnn::ccl::Topology topology() const {
-        return ttnn::ccl::Topology::Linear;
-    }
+    ttnn::ccl::Topology topology() const { return ttnn::ccl::Topology::Linear; }
 
-   private:
+private:
     size_t _line_size;
     size_t _line_index;
+};
+
+struct TensorSyncBundle {
+    const Tensor* tensor;
+    std::optional<TensorSyncSpec> sync_spec;
+};
+
+struct ReaderCircularBufferIds {
+    uint32_t pass_through;
+    uint32_t math_in0;
+    uint32_t math_in1;
+};
+
+struct WriterCircularBufferIds {
+    uint32_t pass_through;
+    uint32_t math_out;
+};
+struct FinalReducerReaderCircularBufferIds {
+    uint32_t math_in0;
+    uint32_t math_in1;
+};
+struct FinalReducerWriterCircularBufferIds {
+    uint32_t math_out;
+};
+struct LineStartReaderCircularBufferIds {
+    uint32_t pass_through;
+};
+struct LineStartWriterCircularBufferIds {
+    uint32_t pass_through;
+};
+struct LineEndReaderCircularBufferIds {
+    uint32_t math_in0;
+    uint32_t math_in1;
+};
+struct LineEndWriterCircularBufferIds {
+    uint32_t math_out;
 };
 
 /*
@@ -139,265 +297,96 @@ class LineTopology {
  * BORROWED FROM REDUCE SCATTER but modified a fair bit
  * TODO: COMMONIZE
  */
-CoreRangeSet select_worker_cores_for_line_topology(size_t num_links) {
+WorkerCoreBundle select_worker_cores_for_line_topology(size_t num_links) {
     static constexpr std::size_t num_directions_per_line = 2;
-    return CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(num_links * num_directions_per_line - 1, 0)));
+    WorkerCoreBundle worker_cores;
+    size_t current_chunk = 0;
+    for (size_t d = 0; d < num_directions_per_line; d++) {
+        worker_cores.partial_reducers[d] =
+            CoreRangeSet(CoreRange(CoreCoord(0, current_chunk), CoreCoord(num_links - 1, current_chunk)));
+        current_chunk++;
+    }
+    worker_cores.final_reducers =
+        CoreRangeSet(CoreRange(CoreCoord(0, current_chunk), CoreCoord(num_links - 1, current_chunk)));
+    current_chunk++;
+
+    // Merge them all into the global set for convenience anywhere we want to access all worker cores easily
+    for (size_t d = 0; d < num_directions_per_line; d++) {
+        worker_cores.all_worker_cores.merge(worker_cores.partial_reducers[d]);
+    }
+    worker_cores.all_worker_cores.merge(worker_cores.final_reducers);
+
+    return worker_cores;
 }
 
 /*
- * Returns 1 or 2 core range sets. Typically returns only one but in the case of a line reduce scatter where we are at the end of the line,
- * then we must split the core range in half (and return 2), one for each direction where half the cores will invoke the ccl::send kernel
- * to implement the start of the line and the others will invoke the typical reduce scatter worker kernels.
- * BORROWED FROM REDUCE SCATTER
+ * Returns 1 or 2 core range sets. Typically returns only one but in the case of a line reduce scatter where we are at
+ * the end of the line, then we must split the core range in half (and return 2), one for each direction where half the
+ * cores will invoke the ccl::send kernel to implement the start of the line and the others will invoke the typical
+ * reduce scatter worker kernels. BORROWED FROM REDUCE SCATTER
  * TODO: COMMONIZE
  */
-CoreRangeSet select_worker_cores(ttnn::ccl::Topology const topology, size_t num_links) {
+WorkerCoreBundle select_worker_cores(ttnn::ccl::Topology const topology, size_t num_links) {
     switch (topology) {
-        case ttnn::ccl::Topology::Linear:
-            return select_worker_cores_for_line_topology(num_links);
+        case ttnn::ccl::Topology::Linear: return select_worker_cores_for_line_topology(num_links);
 
         case ttnn::ccl::Topology::Ring:
             TT_THROW("Ring topology support not yet added to async reduce scatter");
-            return select_worker_cores_for_line_topology(num_links);
+            return WorkerCoreBundle{};
 
-        default: TT_ASSERT(false, "Unsupported topology"); return CoreRangeSet();
+        default: TT_ASSERT(false, "Unsupported topology"); return WorkerCoreBundle{};
     };
 }
 
+size_t compute_math_pages_from_tensor_slices(
+    std::vector<ttnn::ccl::v2::TensorSlice> tensor_slices, size_t pages_per_cb_packet) {
+    using namespace ttnn::ccl::cmd;
 
-// Shape4D<uint32_t> from_tensor_shape(ttnn::Shape const& shape) {
-//     constexpr size_t max_rank = 4;
-//     TT_FATAL(shape.size() <= max_rank, "Reduce scatter device code only supports tensors up to rank 4. Current tensor rank is {}. The host code calling the program factory must reduce the dimensionality", shape.size());
-
-//     Shape4D<uint32_t> shape4d = {1,1,1,1};
-//     size_t output_index = max_rank - 1;
-//     for (int i = shape.size() - 1; i >= 0; --i) {
-//         shape4d[output_index] = shape[i];
-//         output_index--;
-//     }
-//     return shape4d;
-// }
-
-// Pairs of slice size and slice offset
-auto compute_evenly_split_sizes(size_t size, size_t num_slices) {
-
-    const int64_t num_larger_slices_total = size % num_slices;
-    const bool evenly_divisible = num_larger_slices_total == 0;
-    const int64_t smaller_slice_size = size / num_slices;
-    const int64_t larger_slice_size = smaller_slice_size + !evenly_divisible;
-
-    auto compute_slice_dim_size =
-        [larger_slice_size, smaller_slice_size, num_larger_slices_total](int64_t slice_index) {
-            bool is_larger_slice = slice_index < num_larger_slices_total;
-            return is_larger_slice ? larger_slice_size : smaller_slice_size;
-        };
-
-    auto compute_slice_offset = [num_larger_slices_total, larger_slice_size, smaller_slice_size](int64_t slice_index) {
-        int64_t num_larger_slices = std::min(slice_index, num_larger_slices_total);
-        int64_t num_smaller_slices = std::min(slice_index - num_larger_slices, 0L);
-        return num_larger_slices * larger_slice_size + (slice_index - num_larger_slices) * smaller_slice_size;
+    auto get_slice_vol = [pages_per_cb_packet](ttnn::ccl::v2::TensorSlice const& slice) {
+        return round_up(slice.worker_slice_shape.volume(), pages_per_cb_packet);
     };
 
-    auto compute_slice_size_and_offset = [compute_slice_dim_size,compute_slice_offset](size_t slice_index) -> std::pair<size_t, size_t> {
-        return {compute_slice_dim_size(slice_index), compute_slice_offset(slice_index)};
-    };
-    return std::views::iota(0ul, num_slices) | std::views::transform([compute_slice_size_and_offset](size_t slice_index) {
-            return compute_slice_size_and_offset(slice_index);
-        });
-
-}
-
-//
-// Assumed that the tensor_slice shape is in terms of pages, not elements
-std::vector<ttnn::ccl::v2::TensorSlice> compute_page_aligned_slices(
-    size_t const num_slices, const Tensor& input_tensor, size_t split_dim) {
-    std::vector<ttnn::ccl::v2::TensorSlice> tensor_slices;
-
-    auto const& input_tensor_shape = input_tensor.get_shape();
-    tensor_slices.reserve(num_slices);
-
-    // split the input tensor, by shape, into pieces
-    ttnn::ccl::v2::TensorSlice reference_tensor = {
-        from_tensor_shape(input_tensor_shape), from_tensor_shape(input_tensor_shape), {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
-    auto to_cmd_tensor = [&reference_tensor, split_dim](std::pair<size_t, size_t> size_offset) {
-        auto cmd_tensor = reference_tensor;
-        cmd_tensor.tensor_slice_shape[split_dim] = size_offset.first;
-        cmd_tensor.tensor_slice_offset[split_dim] = size_offset.second;
-        return cmd_tensor;
-    };
-
-    const auto tensor_slices_view = compute_evenly_split_sizes(input_tensor_shape[split_dim], num_slices) |
-        std::views::transform([to_cmd_tensor](auto size_offset) { return to_cmd_tensor(size_offset); });
-
-    std::ranges::copy(tensor_slices, std::back_inserter(tensor_slices));
-
-    return tensor_slices;
-}
-
-// //
-// // Assumed that the tensor_slice shape is in terms of pages, not elements
-// std::vector<ttnn::ccl::v2::TensorSlice> split_tensor_slice_across_workers_wrapped_page_aligned(ttnn::ccl::v2::TensorSlice const& tensor_slice, size_t num_workers) {
-//     std::vector<ttnn::ccl::v2::TensorSlice> worker_slices;
-//     worker_slices.reserve(num_workers);
-
-//     const size_t num_pages = tensor_slice.tensor_slice_shape.volume();
-
-//     auto to_cmd_tensor = [&tensor_slice](std::pair<size_t, size_t> size_offset) {
-//         auto cmd_tensor = tensor_slice;
-//         cmd_tensor.worker_pages_per_slice = size_offset.first;
-//         cmd_tensor.worker_start_offset_in_slice.x = size_offset.second;
-//         return cmd_tensor;
-//     };
-
-//     const auto worker_slices_view =
-//         compute_evenly_split_sizes(num_pages, num_workers) |
-//         std::views::transform([to_cmd_tensor](auto size_offset) { return to_cmd_tensor(size_offset); });
-
-//     std::ranges::copy(worker_slices_view, std::back_inserter(worker_slices));
-
-//     return worker_slices;
-// }
-
-
-// TODO: promote to common
-std::vector<ttnn::ccl::v2::TensorSlice> generate_tensor_slices(
-    const size_t num_slices, const Tensor& tensor, size_t split_dim) {
-    return compute_page_aligned_slices(num_slices, tensor, split_dim);
-}
-
-// // Outer vector = per worker command stream, inner vector = commands
-// std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> split_tensor_slices_across_workers_page_aligned_page_aligned(
-//     size_t num_workers, size_t split_dim, std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices) {
-//     // not split up across workers yet
-
-//     auto worker_slices_streams = std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>();
-//     for (auto const& tensor_slice : tensor_slices) {
-//         auto const worker_slices = split_tensor_slice_across_workers_wrapped_page_aligned(tensor_slice, num_workers);
-//         TT_FATAL(worker_slices.size() == num_workers, "Expected {} worker slices for tensor slice but got {}", num_workers, worker_slices.size());
-//         for (size_t i = 0; i < num_workers; i++) {
-//             worker_slices_streams[i].push_back(worker_slices[i]);
-//         }
-//     }
-
-//     return worker_slices_streams;
-// }
-
-// Splits into forward and backward direction commands
-std::tuple<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>> split_worker_slices_by_direction(
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& worker_slices, LineTopology const& topology) {
-    size_t const num_slices_forward = topology.line_size() - 1;
-    size_t const num_slices_backward = topology.line_size() - num_slices_forward;
-
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> forward_direction_commands;
-    forward_direction_commands.reserve(num_slices_forward);
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> backward_direction_commands;
-    backward_direction_commands.reserve(num_slices_backward);
-
-    // first num_slices_forward slices are forward, rest are backward
-    std::ranges::copy(worker_slices.begin(), worker_slices.begin() + num_slices_forward, std::back_inserter(forward_direction_commands));
-    std::ranges::copy(worker_slices.begin() + num_slices_forward, worker_slices.end(), std::back_inserter(backward_direction_commands));
-
-    return {forward_direction_commands, backward_direction_commands};
-}
-
-// Splits into forward and backward direction commands
-std::tuple<std::vector<ttnn::ccl::v2::TensorSlice>, std::vector<ttnn::ccl::v2::TensorSlice>> split_tensor_slices_by_direction(
-    std::vector<ttnn::ccl::v2::TensorSlice> const& tensor_slices, LineTopology const& topology) {
-    size_t const num_slices_forward = topology.line_size() - 1;
-    size_t const num_slices_backward = topology.line_size() - num_slices_forward;
-
-    std::vector<ttnn::ccl::v2::TensorSlice> forward_direction_slices;
-    forward_direction_slices.reserve(num_slices_forward);
-    std::vector<ttnn::ccl::v2::TensorSlice> backward_direction_slices;
-    backward_direction_slices.reserve(num_slices_backward);
-
-    // first num_slices_forward slices are forward, rest are backward
-    std::ranges::copy(tensor_slices.begin(), tensor_slices.begin() + num_slices_forward, std::back_inserter(forward_direction_slices));
-    std::ranges::copy(tensor_slices.begin() + num_slices_forward, tensor_slices.end(), std::back_inserter(backward_direction_slices));
-
-    return {forward_direction_slices, backward_direction_slices};
-}
-
-/*
-// TODO: Commonize as generic generate_read_command_kernel_rt_args function which can be reused by all-gather
-std::vector<uint32_t> generate_read_command_kernel_rt_args(
-    LineTopology const& topology_config,
-    Tensor &intermediates_tensor,
-    ttnn::ccl::EdmLineFabricOpInterface const& line_fabric,
-    std::vector<CclCommandTensor> const& tensor_read_commands)
-{
-    TT_ASSERT(topology_config.line_size() - 1 == tensor_read_commands.size());
-    auto num_slices = tensor_read_commands.size();
-
-    // Add the command args
-    TT_ASSERT(intermediates_tensor.get_shape().size() == 4, "Only 4D tensors are supported for reduce scatter");
-
-    auto const page_size = intermediates_tensor.buffer()->page_size();
-    auto const max_whole_pages_per_edm_buffer = line_fabric.get_edm_buffer_size_bytes() / page_size;
-    std::vector<uint32_t> args = {
-        static_cast<uint32_t>(intermediates_tensor.buffer()->address()),
-        static_cast<uint32_t>(tensor_read_commands.size()),
-        max_whole_pages_per_edm_buffer,
-        page_size
-    };
-
-    std::size_t logged_arg_idx = 0;
-    log_trace(tt::LogOp, "ccl_send arg[{}]: buffer_address = {}", logged_arg_idx, args[logged_arg_idx]);logged_arg_idx++;
-    log_trace(tt::LogOp, "ccl_send arg[{}]: num_commands = {}", logged_arg_idx, args[logged_arg_idx]);logged_arg_idx++;
-    log_trace(tt::LogOp, "ccl_send arg[{}]: max_whole_pages_per_edm_buffer {}", logged_arg_idx, args[logged_arg_idx]);logged_arg_idx++;
-    log_trace(tt::LogOp, "ccl_send arg[{}]: page_size {}", logged_arg_idx, args[logged_arg_idx]);logged_arg_idx++;
-
-    auto const& addr_gen_rt_args = ttnn::ccl::emit_address_generator_runtime_args(intermediates_tensor.device(), intermediates_tensor);
-    std::ranges::copy(addr_gen_rt_args, std::back_inserter(args));
-    for (auto const& arg : addr_gen_rt_args) {
-        log_trace(tt::LogOp, "ccl_send arg[{}]: addr_gen_rt_args[] {}", logged_arg_idx, args[logged_arg_idx]);logged_arg_idx++;
+    size_t total_num_pages = 0;
+    for (auto const &s : tensor_slices) {
+        total_num_pages += get_slice_vol(s);
     }
 
-    log_trace(tt::LogOp, "Generating {} ccl send commands", tensor_read_commands.size());
-    // TODO: relocate this function to a commonly accessible location
-    ttnn::ccl::worker_detail::emit_ccl_send_slice_sequence_commands(tensor_read_commands, args);
-
-    log_trace(tt::LogOp, "Reduce Scatter Sender Worker has {} RT Args: {}", args.size(), args);
-
-    return args;
+    return total_num_pages;
 }
-*/
 
 /*
  * Returns the reader, math, and writer kernels, respectively
  */
-std::tuple<KernelHandle, KernelHandle, KernelHandle> build_line_reduce_scatter_worker_ct(
-        Program& program,
-        // 0: local input tensor, 2: (from remote) input tensor
-        std::vector<const Tensor*> const& input_tensors,
-        ReduceScatterCircularBuffers const& cb_handles,
-        Tensor const& local_output_tensor,
-        // may need to split this up per direction - though both directions should have the same general tensor
-        // specs - particularly w.r.t. the attributes that are used for compile time args
-        Tensor const& remote_output_tensor,
-        CoreRangeSet const& worker_core_range,
-        ttnn::operations::binary::BinaryOpType reduce_op)
-{
-    TT_FATAL(input_tensors.size() == 2, "Reduce scatter only supports two input tensors. One for the original input tensor and one temporary one that holds inputs from the remote chip");
+ReduceScatterKernelHandles build_line_reduce_scatter_worker_ct(
+    Program& program,
+    ProgramTensorsBundle const& all_tensors,
+    ReduceScatterCircularBuffers const& cb_handles,
+    CoreRangeSet const& worker_core_range,
+    ttnn::operations::binary::BinaryOpType reduce_op) {
+    using namespace ttnn::ccl::worker_detail;
+
     // Summary:
     // == READER ==
     //  - First CB: shortcut to writer
     //  - Second CB: to math (local input)
     //  - Third CB: to math (remote input)
 
-    static std::string const& receiver_kernel_path = "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp";
+    static std::string const& receiver_kernel_path =
+        "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp";
     static std::string const& forward_sender_kernel_path = receiver_kernel_path;
-    static std::string const& reduce_kernel_path = "ttnn/cpp/ttnn/operations/eltwise/binary/device/kernels/compute/eltwise_binary_kernel.cpp";
+    static std::string const& reduce_kernel_path =
+        "ttnn/cpp/ttnn/operations/eltwise/binary/device/kernels/compute/eltwise_binary_kernel.cpp";
 
     // Generate the reader kernel
-    std::array<size_t, 3> reader_to_math_circular_buffers = {cb_handles.reader_to_writer_shortcut_cb, cb_handles.reader_to_math_operand0_cb, cb_handles.reader_to_math_operand1_cb};
-    auto reader_kernel_id = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
+    auto const input_tensor_ptrs = {all_tensors.input_tensor, all_tensors.input_tensor_from_remote[0] != nullptr ? all_tensors.input_tensor_from_remote[0] : all_tensors.input_tensor_from_remote[1]};
+    auto reader_kernel_id = generate_multi_command_stream_kernel_ct_args(
         program,
-        std::vector<size_t>(reader_to_math_circular_buffers.begin(), reader_to_math_circular_buffers.end()),
-        input_tensors,
+        // the CBs don't actuall matter for CT args - they will be removed as CT args in the near future
+        //
+        {cb_handles.reader_to_writer_shortcut_cb, cb_handles.reader_to_math_operand0_cb},
+        input_tensor_ptrs,
         worker_core_range,
-        ReaderDataMovementConfig{}
-    );
+        ReaderDataMovementConfig{});
 
     // Generate the math/reducer kernel
     std::vector<uint32_t> compute_kernel_args = {};
@@ -416,292 +405,1127 @@ std::tuple<KernelHandle, KernelHandle, KernelHandle> build_line_reduce_scatter_w
             .defines = eltwise_defines});
 
     // Generate the sender kernel
-    auto sender_kernel_id = ttnn::ccl::worker_detail::generate_multi_command_stream_kernel_ct_args(
+    auto const output_tensor_ptrs = {all_tensors.remote_output[0] != nullptr ? all_tensors.remote_output[0] : all_tensors.remote_output[1], all_tensors.local_output_tensor};
+    auto sender_kernel_id = generate_multi_command_stream_kernel_ct_args(
         program,
         {cb_handles.reader_to_writer_shortcut_cb, cb_handles.math_to_writer_cb},
-        {&remote_output_tensor, &local_output_tensor},
+        output_tensor_ptrs,
         worker_core_range,
-        WriterDataMovementConfig{}
-    );
+        WriterDataMovementConfig{});
 
-    return {reader_kernel_id, math_kernel_id, sender_kernel_id};
+    return ReduceScatterKernelHandles{reader_kernel_id, math_kernel_id, sender_kernel_id};
 }
 
-size_t get_page_size(const Tensor& tensor) {
-    if(tensor.get_layout() == Layout::TILE) {
+static size_t get_page_size(const Tensor& tensor) {
+    if (tensor.get_layout() == Layout::TILE) {
         auto dtype = tt::tt_metal::datatype_to_dataformat_converter(tensor.get_dtype());
-        return tensor.get_tile().get_tile_size(dtype);
-        //this->page_size = input_tensors.at(0).buffer()->page_size();
+        return tensor.get_tensor_spec().tile().get_tile_size(dtype);
+        // this->page_size = input_tensors.at(0).buffer()->page_size();
     } else {
         return tensor.buffer()->page_size();
     }
 }
 
 
-// Move to a common place that tracks all this info per worker
-struct WorkerTensorSlices {
-    // first index == worker index, second index == slice index
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> forward_direction_slices;
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> backward_direction_slices;
-};
+std::pair<std::vector<std::array<ttnn::ccl::cmd::CclHostLowLevelCommandSequence, 2>>, std::vector<size_t>>
+generate_final_reducer_reader_worker_command_streams(
+    ProgramTensorsBundle const& all_tensors,
+    TensorSyncBundle const& partial_output0_tensor_sync_bundle,
+    TensorSyncBundle const& partial_output1_tensor_sync_bundle,
+    FinalReducerReaderCircularBufferIds const& reader_cbs,
+    size_t num_partial_reducer_workers,
+    size_t pages_per_cb_packet,
+    size_t num_workers) {
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd::builder;
+    std::pair<std::vector<std::array<ttnn::ccl::cmd::CclHostLowLevelCommandSequence, 2>>, std::vector<size_t>> result;
+    auto& command_streams = result.first;
+    auto& page_counts = result.second;
+    command_streams.reserve(num_workers);
+    page_counts.reserve(num_workers);
 
-WorkerTensorSlices generate_worker_tensor_slices(
-    Tensor const& tensor,
+    auto const in0_tensor_slice = generate_tensor_slices(1, *partial_output0_tensor_sync_bundle.tensor, 0).at(0);
+    auto in0_worker_slices = split_tensor_slices_across_workers_page_aligned(num_workers, {in0_tensor_slice});
+    auto const in1_tensor_slice = generate_tensor_slices(1, *partial_output1_tensor_sync_bundle.tensor, 0).at(0);
+    auto in1_worker_slices = split_tensor_slices_across_workers_page_aligned(num_workers, {in1_tensor_slice});
 
+    auto const& in0_sync = partial_output0_tensor_sync_bundle.sync_spec;
+    auto const& in1_sync = partial_output1_tensor_sync_bundle.sync_spec;
+    TT_FATAL(in0_sync.has_value(), "Internal error. Final reducer saw that in0 had not tensor synchronization info");
+    TT_FATAL(in1_sync.has_value(), "Internal error. Final reducer saw that in1 had not tensor synchronization info");
+    TT_FATAL(
+        in0_sync.value().num_semaphores() == 1,
+        "Internal error. Expected partial output tensor to only have only sync signal");
+    TT_FATAL(
+        in1_sync.value().num_semaphores() == 1,
+        "Internal error. Expected partial output tensor to only have only sync signal");
+    TT_FATAL(
+        in0_worker_slices.size() == num_workers,
+        "Internal error. Expected number of worker slices to match number of workers");
+    TT_FATAL(
+        in1_worker_slices.size() == num_workers,
+        "Internal error. Expected number of worker slices to match number of workers");
+    for (size_t w = 0; w < num_workers; w++) {
+        TT_FATAL(in0_worker_slices[w].size() == 1, "Internal error. Expected only one slice per worker");
+        TT_FATAL(in1_worker_slices[w].size() == 1, "Internal error. Expected only one slice per worker");
+        command_streams.push_back({});
+        auto& worker_command_stream0 = command_streams.back()[0];
+        worker_command_stream0 = {
+            local_semaphore_wait(in0_sync.value().get_slice_semaphore(0), num_partial_reducer_workers),
+            read_tensor_slice_to_cb(in0_worker_slices[w][0], reader_cbs.math_in0)};
+
+        auto& worker_command_stream1 = command_streams.back()[1];
+        worker_command_stream1 = {
+            local_semaphore_wait(in1_sync.value().get_slice_semaphore(0), num_partial_reducer_workers),
+            read_tensor_slice_to_cb(in1_worker_slices[w][0], reader_cbs.math_in1)};
+
+        page_counts.push_back(compute_math_pages_from_tensor_slices(in0_worker_slices[w], pages_per_cb_packet));
+    }
+
+    return result;
+}
+
+std::vector<ttnn::ccl::cmd::CclHostLowLevelCommandSequence> generate_final_reducer_writer_worker_command_streams(
+    // Should only have populated sync info if fused
+    TensorSyncBundle const& output_tensor_sync_bundle,
+    size_t from_math_cb,
+    size_t num_workers) {
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd::builder;
+
+    auto const tensor_slice = generate_tensor_slices(1, *output_tensor_sync_bundle.tensor, 0).at(0);
+    auto worker_slices = split_tensor_slices_across_workers_page_aligned(num_workers, {tensor_slice});
+
+    auto const& sync = output_tensor_sync_bundle.sync_spec;
+    TT_FATAL(
+        worker_slices.size() == num_workers,
+        "Internal error. Expected number of worker slices to match number of workers");
+    std::vector<ttnn::ccl::cmd::CclHostLowLevelCommandSequence> command_streams;
+    for (size_t w = 0; w < num_workers; w++) {
+        TT_FATAL(worker_slices[w].size() == 1, "Internal error. Expected only one slice per worker");
+        command_streams.push_back({local_write_cb_to_tensor_slice(worker_slices[w][0], from_math_cb)});
+    }
+
+    return command_streams;
+}
+
+std::vector<size_t> compute_math_pages_from_per_worker_tensor_slices(
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& worker_slices, size_t pages_per_cb_packet) {
+    std::vector<size_t> counts;
+    counts.reserve(worker_slices.size());
+    std::ranges::transform(worker_slices, std::back_inserter(counts), [pages_per_cb_packet](auto const& slices) {
+        return compute_math_pages_from_tensor_slices(slices, pages_per_cb_packet);
+    });
+    return counts;
+}
+
+// More efficient implementation is to do the splitting outside but we'll do that after we have something working
+// Outer index is per worker, inner is each command stream (0 and 1 respectively for that worker)
+// second result is total number of pages cycled through the CBs
+std::vector<std::array<ttnn::ccl::cmd::CclHostLowLevelCommandSequence, 2>>
+generate_partial_reducer_reader_worker_command_streams(
+    std::optional<TensorSyncSpec> in0_tensor_sync,
+    std::optional<TensorSyncSpec> in1_tensor_sync,
+    ReaderCircularBufferIds const& reader_cbs,
+    // Same for both operands
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& worker_tensor_slices,
     LineTopology const& topology_config,
-    size_t num_workers,
-    size_t dim
-) {
-    size_t const num_slices = topology_config.line_size();
+    size_t num_workers) {
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd::builder;
 
-    const auto tensor_slices = generate_tensor_slices(num_slices, tensor, dim);
-    auto const [forward_direction_tensor_slices, backward_direction_tensor_slices] = split_tensor_slices_by_direction(tensor_slices, topology_config);
-    return WorkerTensorSlices{
-        split_tensor_slices_across_workers_page_aligned(num_workers, dim, forward_direction_tensor_slices),
-        split_tensor_slices_across_workers_page_aligned(num_workers, dim, backward_direction_tensor_slices)
+    std::vector<std::array<ttnn::ccl::cmd::CclHostLowLevelCommandSequence, 2>> command_streams;
+    command_streams.reserve(num_workers);
+
+    bool in0_async_mode_specified = in0_tensor_sync.has_value();
+    bool in1_async_mode_specified = in1_tensor_sync.has_value();
+    TT_FATAL(in1_async_mode_specified, "Internal error. Expected input tensor sync to be populated");
+    auto const& from_remote_input_tensor_sync = in1_tensor_sync;
+    TT_FATAL(
+        worker_tensor_slices.size() == num_workers,
+        "Internal error. Expected number of worker slices to match number of workers");
+    auto get_cb_base = [](size_t slice_index, ttnn::ccl::Topology topology, uint32_t idx0_cb, uint32_t default_cb) {
+        if (topology == ttnn::ccl::Topology::Linear) {
+            return default_cb;
+        } else {
+            return slice_index == 0 ? idx0_cb : default_cb;
+        }
     };
+    auto get_cb = std::bind(
+        get_cb_base, std::placeholders::_1, topology_config.topology(), reader_cbs.pass_through, reader_cbs.math_in0);
+
+    for (size_t w = 0; w < num_workers; w++) {
+        command_streams.push_back({});
+        {
+            const size_t operand_index = 0;
+            auto& worker_command_stream0 = command_streams.back()[operand_index];
+            for (size_t i = 0; i < worker_tensor_slices[w].size(); i++) {
+                bool last_slice = i == worker_tensor_slices[w].size() - 1;
+                auto const& s = worker_tensor_slices[w][i];
+                if (in0_tensor_sync.has_value()) {
+                    worker_command_stream0.push_back(
+                        local_semaphore_wait(in0_tensor_sync.value().get_slice_semaphore(i), num_workers));
+                }
+                if (last_slice) {
+                    // Make sure not to add the space at the beginning of the CB chunk for packet header
+                    // so when we write out from the other side, we maintain proper alignment
+                    worker_command_stream0.push_back(read_tensor_slice_to_cb(s, get_cb(i)));
+                } else {
+                    worker_command_stream0.push_back(read_tensor_slice_to_cb_for_eventual_fabric_write(s, get_cb(i)));
+                }
+            }
+        }
+        {
+            const size_t operand_index = 1;
+            auto& worker_command_stream1 = command_streams.back()[operand_index];
+            for (size_t i = 0; i < worker_tensor_slices[w].size(); i++) {
+                bool last_slice = i == worker_tensor_slices[w].size() - 1;
+                auto const& s = worker_tensor_slices[w][i];
+                worker_command_stream1.push_back(
+                    local_semaphore_wait(from_remote_input_tensor_sync.value().get_slice_semaphore(i), num_workers));
+                if (last_slice) {
+                    worker_command_stream1.push_back(read_tensor_slice_to_cb(s, reader_cbs.math_in1));
+                } else {
+                    worker_command_stream1.push_back(
+                        read_tensor_slice_to_cb_for_eventual_fabric_write(s, reader_cbs.math_in1));
+                }
+            }
+        }
+    }
+
+    return command_streams;
 }
 
-void generate_reader_kernel_ccl_commands(
-    Tensor const& input_tensor0,
-    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor0_command_sequence_out,
-    bool in_tensor0_is_async,
-
-    Tensor const& input_tensor1_from_remote,
-    ttnn::ccl::cmd::CclHostLowLevelCommandSequence &tensor1_command_sequence_out,
-    bool in_tensor1_is_async,
+std::vector<std::array<ttnn::ccl::cmd::CclHostLowLevelCommandSequence, 2>>
+generate_partial_reducer_writer_worker_command_streams(
+    Program& program,
+    TensorSyncBundle const& remote_output_tensor_sync_bundle,
+    TensorSyncBundle const& local_partial_output_tensor_sync_bundle,
+    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& remote_out_worker_tensor_slices,
+    WriterCircularBufferIds const& writer_cbs,
 
     LineTopology const& topology_config,
-    size_t num_workers,
-    size_t dim,
-    const CoreRangeSet &worker_core_range)
-{
-    auto const worker_tensor0_slices = generate_worker_tensor_slices(input_tensor0, topology_config, num_workers, dim);
-    auto const worker_tensor1_slices = generate_worker_tensor_slices(input_tensor1_from_remote, topology_config, num_workers, dim);
+    CoreRangeSet const& worker_cores,
+    bool is_forward_direction) {
+    size_t num_devices = topology_config.line_size();
 
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd::builder;
 
+    TT_FATAL(
+        local_partial_output_tensor_sync_bundle.sync_spec.has_value(),
+        "Internal error. Expected local partial output tensor to have synchronization info");
+    // Since Command processor currently doesn't support switching between tensors within a single command stream
+    // (future work), we split into two command streams, with each one assigned to one of the two output tensors:
+    //  0. Remote output tensor
+    //  1. Local output tensor
+    //
+    // After all slices have been forwarded to the remote chip, then the command streams synchronize with each other
+    // to indicate that the "from math" CB can be read from
 
+    const size_t num_workers = worker_cores.num_cores();
+    std::vector<std::array<CclHostLowLevelCommandSequence, 2>> command_streams;
+    command_streams.reserve(num_workers);
 
+    auto const local_partial_output_tensor_slice =
+        convert_to_whole_tensor_slice(*local_partial_output_tensor_sync_bundle.tensor);
+    auto const local_output_tensor_slices_per_worker =
+        split_tensor_slices_across_workers_page_aligned(num_workers, {local_partial_output_tensor_slice});
+    TT_FATAL(
+        local_output_tensor_slices_per_worker.size() == num_workers,
+        "Local output tensor slices per worker size mismatch");
+    TT_FATAL(
+        remote_out_worker_tensor_slices.size() == num_workers, "Remote output tensor slices per worker size mismatch");
+
+    auto get_cb_base = [](size_t slice_index, ttnn::ccl::Topology topology, uint32_t idx0_cb, uint32_t default_cb) {
+        if (topology == ttnn::ccl::Topology::Linear) {
+            return default_cb;
+        } else {
+            return slice_index == 0 ? idx0_cb : default_cb;
+        }
+    };
+    auto get_cb = std::bind(
+        get_cb_base, std::placeholders::_1, topology_config.topology(), writer_cbs.pass_through, writer_cbs.math_out);
+
+    TT_FATAL(
+        remote_output_tensor_sync_bundle.sync_spec.has_value(),
+        "Internal error. Expected remote output tensor to have synchronization info");
+    auto const& remote_out_tensor_sync = remote_output_tensor_sync_bundle.sync_spec.value();
+
+    std::vector<std::vector<CclHostLowLevelWorkerCommand>> writer_command_streams_per_worker;
+    auto const next_chip_fabric_unicast = UnicastCommandDestArgs{1, is_forward_direction};
+    auto internal_command_stream_sync_sem_id = CreateSemaphore(program, worker_cores, 0);
+    for (size_t w = 0; w < num_workers; w++) {
+        command_streams.push_back({});
+        {  // Command stream 0
+            const size_t operand_index = 0;
+            auto& worker_command_stream0 = command_streams.back()[operand_index];
+            for (size_t i = 0; i < remote_out_worker_tensor_slices[w].size(); i++) {
+                auto const& s = remote_out_worker_tensor_slices[w][i];
+                log_debug(
+                    tt::LogOp,
+                    "Worker {} Writer Kernel cmds0[{}]: tensor_slice: (.shape=(w={},z={},y={},x={}), "
+                    ".slice_shape=(w={},z={},y={},x={})), .slice_offset=(w={},z={},y={},x={}), "
+                    ".worker_slice_shape=(w={},z={},y={},x={}), .worker_slice_offset=(w={},z={},y={},x={}), cb_id={}",
+                    w,
+                    2 * i,
+                    s.tensor_slice_shape.w,
+                    s.tensor_slice_shape.z,
+                    s.tensor_slice_shape.y,
+                    s.tensor_slice_shape.x,
+                    s.tensor_slice_shape.w,
+                    s.tensor_slice_shape.z,
+                    s.tensor_slice_shape.y,
+                    s.tensor_slice_shape.x,
+                    s.tensor_slice_offset.w,
+                    s.tensor_slice_offset.z,
+                    s.tensor_slice_offset.y,
+                    s.tensor_slice_offset.x,
+                    s.worker_slice_shape.w,
+                    s.worker_slice_shape.z,
+                    s.worker_slice_shape.y,
+                    s.worker_slice_shape.x,
+                    s.worker_slice_offset.w,
+                    s.worker_slice_offset.z,
+                    s.worker_slice_offset.y,
+                    s.worker_slice_offset.x,
+                    get_cb(i));
+
+                worker_command_stream0.push_back(
+                    fabric_write_cb_to_tensor_slice(s, get_cb(i), next_chip_fabric_unicast));
+
+                // remote_out_tensor_sync
+                worker_command_stream0.push_back(fabric_unicast_semaphore_inc_mcast(
+                    // For now we assume the semaphores are consistent across chips
+                    // though this may not be generally safe - it should be for the initial
+                    // experimental cases we care about
+                    CclCommandAddrSemaphoreId{remote_out_tensor_sync.get_slice_semaphore(i)},
+                    CclCommandAtomicInc{1},
+                    remote_out_tensor_sync.get_dest_mcast_spec(),
+                    next_chip_fabric_unicast)
+
+                );
+            }
+            // Finish off by notifying the other command stream that it's safe for it to pull from the
+            // "from math" CB
+            worker_command_stream0.push_back(local_core_semaphore_inc(internal_command_stream_sync_sem_id, 1));
+        }
+        {  // Command stream 1
+            const size_t operand_index = 1;
+            auto& worker_command_stream1 = command_streams.back()[operand_index];
+
+            TT_FATAL(
+                local_output_tensor_slices_per_worker[w].size() == 1,
+                "Local output tensor expected only to have a single tensor slice");
+            // Wait for all-cQlear from first command stream that "from math" CB is no longer being pulled from
+            // Then it's safe to forward to fabric from CB
+            std::ranges::copy(
+                CclHostLowLevelCommandSequence{
+                    local_semaphore_wait(internal_command_stream_sync_sem_id, 1),
+                    local_write_cb_to_tensor_slice(local_output_tensor_slices_per_worker[w][0], writer_cbs.math_out),
+                    local_chip_semaphore_inc_mcast(
+                        CclCommandAddrSemaphoreId{
+                            local_partial_output_tensor_sync_bundle.sync_spec.value().get_slice_semaphore(0)},
+                        CclCommandAtomicInc{1},
+                        local_partial_output_tensor_sync_bundle.sync_spec.value().get_dest_mcast_spec())},
+                std::back_inserter(worker_command_stream1));
+        }
+    }
+
+    return command_streams;
 }
 
-operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric (
+// TODO: optimize to have set block_size == packet_size
+std::vector<uint32_t> generate_reduce_op_kernel_rt_args(size_t total_num_math_pages) {
+    auto const& args = std::vector<uint32_t>{total_num_math_pages, 1};
+
+    std::size_t i = 0;
+    log_trace(tt::LogOp, "\tReduce Scatter Worker RT Args:");
+    log_trace(tt::LogOp, "\t\tblock_size: {}", args.at(i++));
+    log_trace(tt::LogOp, "\t\ttotal_num_math_pages: {}", args.at(i++));
+    TT_ASSERT(args.size() == i, "Missed some args");
+
+    return args;
+}
+
+void set_math_runtime_args(
+    Program& program, KernelHandle math_kernel_id, CoreCoord const& worker_logical, size_t total_num_math_pages) {
+    log_trace(tt::LogOp, "Setting math kernel RT args");
+    auto rt_args = generate_reduce_op_kernel_rt_args(total_num_math_pages);
+    tt::tt_metal::SetRuntimeArgs(program, math_kernel_id, worker_logical, rt_args);
+}
+
+void create_final_reducer_worker_rt_args_not_end_of_line(
+    Program& program,
+    Device* device,
+    ProgramTensorsBundle const& all_program_tensors,
+    ReduceScatterKernelHandles const& kernel_ids,
+    FinalReducerReaderCircularBufferIds const& final_reducer_reader_cbs,
+    uint32_t math_out_cb,
+    size_t const num_partial_reducer_workers_per_direction,
+    CoreRangeSet const& final_reducer_worker_cores,
+    size_t const pages_per_cb_packet,
+    size_t const page_size) {
+    using namespace ttnn::ccl::worker_detail;
+
+    std::array<TensorSyncBundle, 2> const& partial_output_tensor_sync_bundles = {
+        TensorSyncBundle{
+            all_program_tensors.local_output_partial[LineDirection::FORWARD],
+            all_program_tensors.local_output_partial_sync[LineDirection::FORWARD]},
+        TensorSyncBundle{
+            all_program_tensors.local_output_partial[LineDirection::BACKWARD],
+            all_program_tensors.local_output_partial_sync[LineDirection::BACKWARD]},
+    };
+    auto const& partial_output_tensor_from_forward_direction =
+        all_program_tensors.local_output_partial[LineDirection::FORWARD];
+    auto const& partial_output_tensor_from_backward_direction =
+        all_program_tensors.local_output_partial[LineDirection::BACKWARD];
+
+    auto const [final_reducer_reader_commands, per_worker_math_page_counts] =
+        generate_final_reducer_reader_worker_command_streams(
+            all_program_tensors,
+            partial_output_tensor_sync_bundles[LineDirection::FORWARD],
+            partial_output_tensor_sync_bundles[LineDirection::BACKWARD],
+            final_reducer_reader_cbs,
+            num_partial_reducer_workers_per_direction,
+            pages_per_cb_packet,
+            final_reducer_worker_cores.num_cores());
+
+    auto const final_reducer_writer_commands = generate_final_reducer_writer_worker_command_streams(
+        TensorSyncBundle{all_program_tensors.local_output_tensor, all_program_tensors.local_output_sync},
+        math_out_cb,
+        final_reducer_worker_cores.num_cores());
+
+    auto const final_reducer_worker_cores_vec = corerange_to_cores(final_reducer_worker_cores, std::nullopt, true);
+    TT_FATAL(
+        per_worker_math_page_counts.size() == final_reducer_worker_cores.size(),
+        "Internal error. Expected number of math pages to match number of workers");
+    for (size_t i = 0; i < final_reducer_worker_cores.size(); i++) {
+        auto const& w_logical = final_reducer_worker_cores_vec[i];
+        generate_multi_input_command_stream_kernel_rt_args(
+            program,
+            kernel_ids.reader,
+            {all_program_tensors.local_output_partial[LineDirection::FORWARD],
+             all_program_tensors.local_output_partial[LineDirection::BACKWARD]},
+            {page_size, page_size},
+            device,
+            pages_per_cb_packet,  // TODO: get from fabric
+            {w_logical},
+            final_reducer_reader_commands.at(i).at(0),
+            final_reducer_reader_commands.at(i).at(1),
+            std::nullopt,
+            std::nullopt);
+        set_math_runtime_args(program, kernel_ids.math, w_logical, per_worker_math_page_counts[i]);
+        generate_multi_input_command_stream_kernel_rt_args(
+            program,
+            kernel_ids.writer,
+            {all_program_tensors.local_output_tensor},
+            {page_size},
+            device,
+            pages_per_cb_packet,  // TODO: get from fabric
+            {w_logical},
+            final_reducer_writer_commands.at(i),
+            std::nullopt,
+            std::nullopt,
+            std::nullopt);
+    }
+}
+
+void populate_partial_reduce_rt_args(
+    Program& program,
+    Device* device,
+    ttnn::ccl::EdmLineFabricOpInterface& fabric,
+    ProgramTensorsBundle const& all_tensors,
+    ReduceScatterKernelHandles const& kernel_ids,
+    ReaderCircularBufferIds const& partial_reducer_reader_cbs,
+    WriterCircularBufferIds const& partial_reducer_writer_cbs,
+
+    std::array<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, 2> const& reader_worker_slices_by_direction,
+    std::array<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, 2> const& writer_worker_slices_by_direction,
+
+    LineTopology const& topology_config,
+    // per direction, per worker
+    std::array<CoreRangeSet, 2> const& partial_reducer_worker_cores,
+    size_t const pages_per_cb_packet,
+    size_t const page_size) {
+    using namespace ttnn::ccl::worker_detail;
+
+    std::array<std::vector<size_t>, 2> const num_math_in_cb_pages = {
+        compute_math_pages_from_per_worker_tensor_slices(
+            reader_worker_slices_by_direction[LineDirection::FORWARD], pages_per_cb_packet),
+        compute_math_pages_from_per_worker_tensor_slices(
+            reader_worker_slices_by_direction[LineDirection::BACKWARD], pages_per_cb_packet)};
+
+    std::array<std::vector<CoreCoord>, 2> partial_reducer_worker_cores_vec = {
+        corerange_to_cores(partial_reducer_worker_cores[LineDirection::FORWARD], std::nullopt, true),
+        corerange_to_cores(partial_reducer_worker_cores[LineDirection::BACKWARD], std::nullopt, true)};
+    for (auto line_direction : {LineDirection::FORWARD, LineDirection::BACKWARD}) {
+        // Logic for any chip in the "middle" of the line
+        bool is_forward_direction = line_direction == LineDirection::FORWARD;
+        auto const partial_reducer_reader_commands = generate_partial_reducer_reader_worker_command_streams(
+            all_tensors.input_tensor_sync,
+            all_tensors.input_tensor_from_remote_sync[line_direction],
+            partial_reducer_reader_cbs,
+            reader_worker_slices_by_direction[line_direction],
+            topology_config,
+            partial_reducer_worker_cores_vec[line_direction].size());
+
+        auto const partial_reducer_writer_commands = generate_partial_reducer_writer_worker_command_streams(
+            program,
+            TensorSyncBundle{all_tensors.remote_output[line_direction], all_tensors.remote_output_sync[line_direction]},
+            TensorSyncBundle{
+                all_tensors.local_output_partial[line_direction],
+                all_tensors.local_output_partial_sync[line_direction]},
+            writer_worker_slices_by_direction[line_direction],
+            partial_reducer_writer_cbs,
+            topology_config,
+            partial_reducer_worker_cores[line_direction],
+            is_forward_direction);
+
+        auto fwd_fabric_connection =
+            is_forward_direction
+                ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(
+                      fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD))
+                : std::nullopt;
+        auto bwd_fabric_connection =
+            is_forward_direction
+                ? std::nullopt
+                : std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(
+                      fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD));
+        TT_FATAL(
+            num_math_in_cb_pages[line_direction].size() == partial_reducer_worker_cores_vec[line_direction].size(),
+            "Internal error. Expected number of math pages to match number of workers");
+        for (size_t i = 0; i < partial_reducer_worker_cores_vec[line_direction].size(); i++) {
+            auto const& w_logical = partial_reducer_worker_cores_vec[line_direction][i];
+            // Reader kernel RT args
+            generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                kernel_ids.reader,
+                {all_tensors.input_tensor, all_tensors.input_tensor_from_remote[line_direction]},
+                {page_size, page_size},
+                device,
+                pages_per_cb_packet,  // TODO: get from fabric
+                {w_logical},
+                partial_reducer_reader_commands.at(i).at(0),
+                partial_reducer_reader_commands.at(i).at(1),
+                std::nullopt,
+                std::nullopt);
+            set_math_runtime_args(program, kernel_ids.math, w_logical, num_math_in_cb_pages[line_direction][i]);
+            generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                kernel_ids.writer,
+                {all_tensors.remote_output[line_direction], all_tensors.local_output_partial[line_direction]},
+                {page_size, page_size},
+                device,
+                pages_per_cb_packet,  // TODO: get from fabric
+                {w_logical},
+                partial_reducer_writer_commands.at(i).at(0),
+                partial_reducer_writer_commands.at(i).at(1),
+                fwd_fabric_connection,
+                bwd_fabric_connection);
+        }
+        //////////////
+    }
+}
+
+void create_worker_runtime_args_for_inactive_workers(
+    Program& program,
+    Device* device,
+    ProgramTensorsBundle const& all_tensors,
+    ReduceScatterKernelHandles const& kernel_ids,
+    CoreRangeSet const& inactive_cores) {
+    using namespace ttnn::ccl::worker_detail;
+
+    generate_multi_input_command_stream_kernel_rt_args(
+        program,
+        kernel_ids.reader,
+        {all_tensors.input_tensor},
+        {0, 0},
+        device,
+        0,  // TODO: get from fabric
+        inactive_cores,
+        {},
+        std::nullopt,
+        std::nullopt,
+        std::nullopt);
+
+    tt::tt_metal::SetRuntimeArgs(program, kernel_ids.math, inactive_cores, generate_reduce_op_kernel_rt_args(0));
+
+    generate_multi_input_command_stream_kernel_rt_args(
+        program,
+        kernel_ids.writer,
+        {all_tensors.input_tensor},
+        {0, 0},
+        device,
+        0,  // TODO: get from fabric
+        inactive_cores,
+        {},
+        std::nullopt,
+        std::nullopt,
+        std::nullopt);
+}
+
+void create_worker_runtime_args_end_of_line(
+    Program& program,
+    Device* device,
+    ttnn::ccl::EdmLineFabricOpInterface& fabric,
+    ProgramTensorsBundle const& all_tensors,
+    ReduceScatterKernelHandles const& kernel_ids,
+    LineTopology line_topology,
+    CoreRangeSet const& line_start_worker_cores,
+    CoreRangeSet const& line_end_worker_cores,
+    LineStartReaderCircularBufferIds const& line_start_reader_cbs,
+    LineStartWriterCircularBufferIds const& line_start_writer_cbs,
+    LineEndReaderCircularBufferIds const& line_end_reader_cbs,
+    LineEndWriterCircularBufferIds const& line_end_writer_cbs,
+    size_t pages_per_cb_packet,
+    size_t page_size,
+    size_t dim) {
+    using namespace ttnn::ccl::worker_detail;
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::uops;
+    using namespace ttnn::ccl::cmd::builder;
+
+    TT_FATAL(all_tensors.input_tensor != nullptr, "Input tensor must be populated");
+    TT_FATAL(all_tensors.local_output_tensor != nullptr, "Output tensor must be populated");
+    if (line_topology.is_first_device_in_line(LineDirection::FORWARD)) {
+        TT_FATAL(
+            all_tensors.input_tensor_from_remote[LineDirection::FORWARD] != nullptr,
+            "Input tensor from remote must be populated");
+        TT_FATAL(
+            all_tensors.input_tensor->shape() == all_tensors.input_tensor_from_remote[LineDirection::FORWARD]->shape(),
+            "Input tensor and input from remote tensor must have the same shape");
+    }
+    if (line_topology.is_first_device_in_line(LineDirection::BACKWARD)) {
+        TT_FATAL(
+            all_tensors.input_tensor_from_remote[LineDirection::BACKWARD] != nullptr,
+            "Input tensor from remote must be populated");
+        TT_FATAL(
+            all_tensors.input_tensor->shape() == all_tensors.input_tensor_from_remote[LineDirection::BACKWARD]->shape(),
+            "Input tensor and input from remote tensor must have the same shape");
+    }
+
+    size_t nchips = line_topology.line_size();
+    size_t curr_chip = line_topology.line_index();
+
+    auto num_workers = line_start_worker_cores.num_cores();
+    TT_FATAL(
+        line_start_worker_cores.num_cores() == line_end_worker_cores.num_cores(),
+        "Internal error. Expected number of workers to match");
+    // out_slices = partial_out_tensor.chunk(n=line_size,dim=dim)
+    // out_slices_fwd = reverse(out_slices[line_topology.line_index() + 1:])
+    // worker_out_slices_fwd = distribute_across_workers(out_slices_fwd)
+    // out_slices_bwd = out_slices[:line_topology.line_index() + 1] // assuming exclusive end
+    // worker_out_slices_bwd = distribute_across_workers(out_slices_bwd, n_workers)
+    auto const reader_in_slices = generate_tensor_slices(nchips, *all_tensors.input_tensor, dim);
+
+    auto reader_slices_fwd = vslice(reader_in_slices, reader_in_slices.size() - 1, curr_chip + 1);
+    auto reader_slices_bwd = vslice(reader_in_slices, 0, curr_chip + 1);
+    auto remote_writer_slices_fwd = vslice(reader_in_slices, reader_in_slices.size() - 1, curr_chip + 1);
+    auto remote_writer_slices_bwd = vslice(reader_in_slices, 0, curr_chip + 1);
+    TT_FATAL(
+        reader_slices_fwd.size() + reader_slices_bwd.size() == nchips + 1,
+        "Internal calculation error. Expected number of slices to match line size + 1");
+
+    auto reader_worker_sliced_fwd = split_tensor_slices_across_workers_page_aligned(num_workers, reader_slices_fwd);
+    auto reader_worker_sliced_bwd = split_tensor_slices_across_workers_page_aligned(num_workers, reader_slices_bwd);
+    auto remote_writer_worker_sliced_fwd =
+        split_tensor_slices_across_workers_page_aligned(num_workers, remote_writer_slices_fwd);
+    auto remote_writer_worker_sliced_bwd =
+        split_tensor_slices_across_workers_page_aligned(num_workers, remote_writer_slices_bwd);
+
+    std::array<decltype(reader_worker_sliced_fwd), 2> reader_worker_slices = {
+        reader_worker_sliced_fwd, reader_worker_sliced_bwd};
+    std::array<decltype(remote_writer_worker_sliced_fwd), 2> remote_writer_worker_slices = {
+        remote_writer_worker_sliced_fwd, remote_writer_worker_sliced_bwd};
+
+    std::array<std::vector<CoreCoord>, 2> const reader_worker_cores_per_direction = {
+        corerange_to_cores(line_start_worker_cores, std::nullopt, true),
+        corerange_to_cores(line_end_worker_cores, std::nullopt, true)};
+    std::array<std::vector<CoreCoord>, 2> const& writer_worker_cores_per_direction = reader_worker_cores_per_direction;
+
+    auto const local_partial_output_tensor_slice = convert_to_whole_tensor_slice(*all_tensors.local_output_tensor);
+    auto writer_end_of_line_output_worker_slices =
+        split_tensor_slices_across_workers_page_aligned(num_workers, {local_partial_output_tensor_slice});
+    TT_FATAL(
+        writer_end_of_line_output_worker_slices.size() == num_workers,
+        "Internal error. Expected number of worker slices to match number of workers");
+
+    for (auto direction : {LineDirection::FORWARD, LineDirection::BACKWARD}) {
+        bool is_forward_direction = direction == LineDirection::FORWARD;
+        auto fwd_fabric_connection =
+            is_forward_direction
+                ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(
+                      fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD))
+                : std::nullopt;
+        auto bwd_fabric_connection =
+            is_forward_direction
+                ? std::nullopt
+                : std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(
+                      fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD));
+
+        bool is_start_of_line = line_topology.is_first_device_in_line(direction);
+        auto const& reader_worker_cores = reader_worker_cores_per_direction[direction];
+        auto const& writer_worker_cores = writer_worker_cores_per_direction[direction];
+        TT_FATAL(
+            reader_worker_cores.size() == num_workers,
+            "Internal error. Expected number of worker slices to match number of workers");
+        TT_FATAL(
+            writer_worker_cores.size() == num_workers,
+            "Internal error. Expected number of worker slices to match number of workers");
+
+        std::vector<std::vector<CclHostLowLevelWorkerCommand>> worker_in0_cmd_stream(num_workers);
+        std::optional<std::vector<std::vector<CclHostLowLevelWorkerCommand>>> worker_in1_cmd_stream;
+        std::vector<std::vector<CclHostLowLevelWorkerCommand>> worker_out0_cmd_stream(num_workers);
+        // TT_FATAL(reader_worker_slices_by_direction[direction].size() == num_workers, "Internal error. Expected number
+        // of worker slices to match number of workers");
+        TT_FATAL(
+            reader_worker_slices[direction].size() == num_workers,
+            "Internal error. Expected number of worker slices to match number of workers");
+        TT_FATAL(
+            reader_worker_slices[direction].size() == num_workers,
+            "Internal error. Expected number of worker slices to match number of workers");
+        if (!is_start_of_line) {
+            worker_in1_cmd_stream = std::vector<std::vector<CclHostLowLevelWorkerCommand>>(num_workers);
+        }
+        for (size_t i = 0; i < num_workers; i++) {
+            auto& in0_cmd_stream = worker_in0_cmd_stream[i];
+            auto& out0_cmd_stream = worker_out0_cmd_stream[i];
+
+            Tensor *output_tensor_ptr = nullptr;
+            std::vector<Tensor*> input_tensor_ptrs = {nullptr, nullptr};
+            ;
+            auto const& w_logical = reader_worker_cores[i];
+            size_t num_math_pages = 0;
+            if (is_start_of_line) {
+                output_tensor_ptr = all_tensors.remote_output[direction];
+                input_tensor_ptrs[0] = all_tensors.input_tensor;
+                input_tensor_ptrs[1] = all_tensors.input_tensor_from_remote[direction];
+                TT_FATAL(
+                    reader_worker_slices[direction][i].size() == 1,
+                    "Internal error. Expected number of worker slices to match number of workers");
+                for (auto const& slice : reader_worker_slices[direction][i]) {
+                    in0_cmd_stream.push_back(
+                        read_tensor_slice_to_cb_for_eventual_fabric_write(slice, line_start_reader_cbs.pass_through));
+                }
+
+                for (size_t s = 0; s < remote_writer_worker_slices[direction][i].size(); s++) {
+                    auto const& slice = remote_writer_worker_slices[direction][i][s];
+                    out0_cmd_stream.push_back(fabric_write_cb_to_tensor_slice(
+                        slice,
+                        line_start_writer_cbs.pass_through,
+                        UnicastCommandDestArgs{1, direction == LineDirection::FORWARD}));
+                    out0_cmd_stream.push_back(fabric_unicast_semaphore_inc_mcast(
+                        CclCommandAddrSemaphoreId{
+                            all_tensors.remote_output_sync[direction].get_slice_semaphore(s)},  // is this correct???
+                        CclCommandAtomicInc{1},
+                        all_tensors.remote_output_sync[direction].get_dest_mcast_spec(),
+                        UnicastCommandDestArgs{1, direction == LineDirection::FORWARD}));
+                }
+            } else {
+                output_tensor_ptr = all_tensors.local_output_tensor;
+                input_tensor_ptrs[0] = all_tensors.input_tensor_from_remote[direction];
+                auto& in1_cmd_stream = worker_in1_cmd_stream.value()[i];
+                TT_FATAL(
+                    worker_in1_cmd_stream.has_value(), "Internal error. Expected in1 command stream to be populated");
+                worker_in1_cmd_stream.value().push_back({});
+                TT_FATAL(
+                    writer_end_of_line_output_worker_slices[i].size() == 1,
+                    "Internal error. Expected only one slice per worker");
+                auto const& from_remote_sync = direction == LineDirection::FORWARD
+                                                   ? all_tensors.input_tensor_from_remote_sync[LineDirection::FORWARD]
+                                                   : all_tensors.input_tensor_from_remote_sync[LineDirection::BACKWARD];
+                auto const& worker_in_slices = reader_worker_slices[direction][i];
+                TT_FATAL(worker_in_slices.size() == 1, "Internal error. Expected only one slice per worker");
+                in0_cmd_stream.push_back(read_tensor_slice_to_cb(worker_in_slices[0], line_end_reader_cbs.math_in0));
+
+                in1_cmd_stream.push_back(local_semaphore_wait(from_remote_sync.get_slice_semaphore(0), num_workers));
+                in1_cmd_stream.push_back(read_tensor_slice_to_cb(worker_in_slices[0], line_end_reader_cbs.math_in1));
+
+                num_math_pages = compute_math_pages_from_tensor_slices(worker_in_slices, pages_per_cb_packet);
+
+                out0_cmd_stream.push_back(local_write_cb_to_tensor_slice(
+                    writer_end_of_line_output_worker_slices[i][0], line_end_writer_cbs.math_out));
+            }
+            TT_FATAL(output_tensor_ptr != nullptr, "Internal error. Expected output tensor to be populated");
+            TT_FATAL(input_tensor_ptrs[0] != nullptr, "Internal error. Expected input tensor to be populated");
+
+            generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                kernel_ids.reader,
+                input_tensor_ptrs,
+                {page_size, page_size},
+                device,
+                pages_per_cb_packet,  // TODO: get from fabric
+                {w_logical},
+                in0_cmd_stream,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt);
+            set_math_runtime_args(program, kernel_ids.math, w_logical, num_math_pages);
+            generate_multi_input_command_stream_kernel_rt_args(
+                program,
+                kernel_ids.writer,
+                {output_tensor_ptr},
+                {page_size, page_size},
+                device,
+                pages_per_cb_packet,  // TODO: get from fabric
+                {w_logical},
+                out0_cmd_stream,
+                std::nullopt,
+                fwd_fabric_connection,
+                bwd_fabric_connection);
+        }
+    }
+}
+
+void create_worker_runtime_args_not_end_of_line(
     Program &program,
-    ttnn::ccl::EdmLineFabricOpInterface &fabric,
+    ProgramTensorsBundle const& all_program_tensors,
+    Device* device,
+    size_t dim,
+    ttnn::ccl::EdmLineFabricOpInterface& fabric,
+    std::array<CoreRangeSet, 2> const& partial_reducer_worker_cores_per_direction,
+    CoreRangeSet const& final_reducer_worker_cores,
+    ReduceScatterKernelHandles const& kernel_ids,
+    ReaderCircularBufferIds const& partial_reducer_reader_cbs,
+    WriterCircularBufferIds const& partial_reducer_writer_cbs,
+    FinalReducerReaderCircularBufferIds const& final_reducer_reader_cbs,
+    FinalReducerWriterCircularBufferIds const& final_reducer_writer_cbs,
+    size_t pages_per_cb_packet,
+    uint32_t math_out_cb,
+    LineTopology topology_config,
+    size_t page_size) {
+
+    using namespace ttnn::ccl::worker_detail;
+    using namespace ttnn::ccl::cmd;
+    using namespace ttnn::ccl::cmd::builder;
+
+    for (auto direction : {LineDirection::FORWARD, LineDirection::BACKWARD}) {
+        TT_FATAL(all_program_tensors.remote_output[direction] != nullptr, "Internal error. Expected remote output tensor from direction {} to be populated", direction);
+        TT_FATAL(all_program_tensors.input_tensor_from_remote[direction] != nullptr, "Internal error. Expected input tensor from remote direction {} to be populated", direction);
+        TT_ASSERT(all_program_tensors.input_tensor->shape() == all_program_tensors.remote_output[direction]->shape(),
+            "Input tensor and remote output tensor - direction {} must have the same shape", direction);
+        TT_ASSERT(all_program_tensors.input_tensor->shape() == all_program_tensors.input_tensor_from_remote[direction]->shape(),
+            "Input tensor and input from remote tensor from direction {} must have the same shape", direction);
+    }
+    TT_FATAL(partial_reducer_worker_cores_per_direction[LineDirection::FORWARD].num_cores() == partial_reducer_worker_cores_per_direction[LineDirection::BACKWARD].num_cores(),
+        "Internal error. Expected number of partial reducer workers to be the same for both directions");
+
+    auto const num_workers = partial_reducer_worker_cores_per_direction[LineDirection::FORWARD].num_cores();
+    auto const nchips = topology_config.line_size();
+    auto const last_chip = topology_config.line_size() - 1;
+    // in_tensor_slices = input_tensor.shape.chunk(n=line_size, dim=dim)
+    // in_slices_fwd = reverse(in_tensor_slices[topology_config.line_index():]) --> For chip 1, of 4 chip line we want
+    // slices 3, 2, 1 in_slices_bwd = in_tensor_slices[:line_toptopology_configology.line_index() + 1] // assuming exclusive end -->
+    // For chip 1, of 4 chip line we want slices 0, 1 out_remote_slices_fwd =
+    // reverse(in_tensor_slices[topology_config.line_index() + 1:]) --> For chip 1, of 4 chip line we want slices 3, 2
+    // out_remote_slices_bwd = in_tensor_slices[topology_config.line_index():]) --> For chip 1, of 4 chip line we want
+    // slices 0 (we are only forwarding one slice) Note those that vslice uses inclusive ends so the end values below
+    // are off-by-one from the examples above
+    auto const input_tensor_slices = generate_tensor_slices(nchips, *all_program_tensors.input_tensor, dim);
+    TT_FATAL(input_tensor_slices.size() == nchips, "Internal error. Expected number of slices to match line size");
+
+    // backward sequence from end to current chip
+    auto const in_slices_fwd = vslice(input_tensor_slices, last_chip, topology_config.line_index());
+    auto const in_slices_bwd = vslice(input_tensor_slices, 0, topology_config.line_index());  //
+    auto const out_remote_slices_fwd = vslice(input_tensor_slices, last_chip, topology_config.line_index() + 1);
+    auto const out_remote_slices_bwd = vslice(input_tensor_slices, topology_config.line_index(), last_chip);
+
+    std::array<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, 2> reader_worker_slices_by_direction = {
+        split_tensor_slices_across_workers_page_aligned(num_workers, in_slices_fwd),
+        split_tensor_slices_across_workers_page_aligned(num_workers, in_slices_bwd)
+    };
+    std::array<std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>, 2> writer_worker_slices_by_direction = {
+        split_tensor_slices_across_workers_page_aligned(num_workers, out_remote_slices_fwd),
+        split_tensor_slices_across_workers_page_aligned(num_workers, out_remote_slices_bwd)
+    };
+
+
+    populate_partial_reduce_rt_args(
+        program,
+        device,
+        fabric,
+        all_program_tensors,
+        kernel_ids,
+        partial_reducer_reader_cbs,
+        partial_reducer_writer_cbs,
+
+        reader_worker_slices_by_direction,
+        writer_worker_slices_by_direction,
+        topology_config,
+        partial_reducer_worker_cores_per_direction,
+        pages_per_cb_packet,
+        page_size);
+
+    create_final_reducer_worker_rt_args_not_end_of_line(
+        program,
+        device,
+        all_program_tensors,
+        kernel_ids,
+        final_reducer_reader_cbs,
+        final_reducer_writer_cbs.math_out,
+        num_workers,
+        final_reducer_worker_cores,
+        pages_per_cb_packet,
+        page_size);
+}
+
+void add_final_output_sync_for_safe_fabric_teardown(
+    ProgramTensorsBundle& all_tensors,
+    Device* device,
+    Program& program,
+    CoreCoord teardown_worker,
+    size_t expected_number_of_producers) {
+    if (!all_tensors.local_output_sync.has_value()) {
+        int dest_noc0_x_start = device->worker_core_from_logical_core(teardown_worker).x;
+        int dest_noc0_y_start = device->worker_core_from_logical_core(teardown_worker).y;
+        int dest_noc0_x_end = device->worker_core_from_logical_core(teardown_worker).x;
+        int dest_noc0_y_end = device->worker_core_from_logical_core(teardown_worker).y;
+        all_tensors.local_output_sync =
+            TensorSyncSpec{
+                {CreateSemaphore(program, CoreRange(teardown_worker), 0, CoreType::WORKER)},
+                {expected_number_of_producers},
+                dest_noc0_x_start,
+                dest_noc0_y_start,
+                dest_noc0_x_end,
+                dest_noc0_y_end
+            };
+    }
+}
+
+void validate_tensors(ProgramTensorsBundle const& all_tensors, LineTopology topology_config) {
+    if (topology_config.topology() == ttnn::ccl::Topology::Linear) {
+        const size_t page_size = get_page_size(*all_tensors.input_tensor);
+        for (auto direction : {LineDirection::FORWARD, LineDirection::BACKWARD}) {
+            if (!topology_config.is_at_end_of_line()) {
+                TT_FATAL(all_tensors.input_tensor_from_remote[direction] != nullptr, "Input tensor from remote must be populated");
+                TT_FATAL(all_tensors.remote_output[direction] != nullptr, "Remote output tensor must be populated");
+                TT_FATAL(all_tensors.local_output_partial[direction] != nullptr, "Local output partial tensor must be populated");
+                TT_FATAL(page_size == get_page_size(*all_tensors.input_tensor_from_remote[direction]), "Input tensor from remote must have the same page size as input tensor");
+                TT_FATAL(page_size == get_page_size(*all_tensors.remote_output[direction]), "Remote output tensor must have the same page size as input tensor");
+                TT_FATAL(page_size == get_page_size(*all_tensors.local_output_partial[direction]), "Local output partial tensor must have the same page size as input tensor");
+            }
+            if (topology_config.is_first_device_in_line(direction)) {
+                TT_FATAL(all_tensors.input_tensor_from_remote[direction] == nullptr, "Input tensor from remote must be populated");
+                TT_FATAL(all_tensors.remote_output[direction] != nullptr, "Remote output tensor must be populated");
+                TT_FATAL(page_size == get_page_size(*all_tensors.remote_output[direction]), "Remote output tensor must have the same page size as input tensor");
+            } else if (topology_config.is_last_device_in_line(direction)) {
+                TT_FATAL(all_tensors.input_tensor_from_remote[direction] != nullptr, "Input tensor from remote must be populated");
+                TT_FATAL(all_tensors.remote_output[direction] == nullptr, "Remote output tensor must be populated");
+                TT_FATAL(page_size == get_page_size(*all_tensors.input_tensor_from_remote[direction]), "Input tensor from remote must have the same page size as input tensor");
+            }
+            if (all_tensors.local_output_partial[direction] != nullptr) {
+                TT_FATAL(
+                    all_tensors.local_output_partial[direction]->shape() == all_tensors.local_output_tensor->shape(),
+                    "Partial output tensor and local output tensor must have the same shape");
+            }
+            if (all_tensors.input_tensor_from_remote[direction] != nullptr) {
+                TT_FATAL(
+                    all_tensors.input_tensor_from_remote[direction]->shape() == all_tensors.input_tensor->shape(),
+                    "Input tensor from remote and input tensor must have the same shape");
+            }
+            if (all_tensors.remote_output[direction] != nullptr) {
+                TT_FATAL(
+                    all_tensors.remote_output[direction]->shape() == all_tensors.input_tensor->shape(),
+                    "Remote output tensor and input tensor must have the same shape");
+            }
+        }
+    } else {
+        return;
+    }
+}
+
+operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric(
+    Program& program,
+    ttnn::ccl::EdmLineFabricOpInterface& fabric,
     Tensor& input_tensor,
-    Tensor& input_tensor_from_remote,
     Tensor& local_output_tensor,
-    std::optional<std::reference_wrapper<Tensor>> const &foreward_direction_remote_output_tensor,
-    std::optional<std::reference_wrapper<Tensor>> const &backward_direction_remote_output_tensor,
+    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
+    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
+    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
+    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
+    std::optional<Tensor> &foreward_direction_remote_output_tensor,
+    std::optional<Tensor> &backward_direction_remote_output_tensor,
     ttnn::operations::binary::BinaryOpType reduce_op,
     const uint32_t dim,
     const size_t num_links,
-    ttnn::ccl::Topology topology
-    ) {
-    Device *device = input_tensor.device();
+    ttnn::ccl::Topology topology) {
+    using namespace ttnn::ccl::worker_detail;
 
-    auto const& topology_config = LineTopology(fabric.get_device_count(), fabric.get_index_of_device(input_tensor.device()));
+    // Constants/ "Globals"
+    auto math_in0_cb = tt::CB::c_in0;
+    auto math_in1_cb = tt::CB::c_in1;
+    auto math_out_cb = tt::CB::c_out0;
+    auto pass_through_cb = tt::CB::c_in2;
+    const ReaderCircularBufferIds reader_cbs = {pass_through_cb, math_in0_cb, math_in1_cb};
+    const WriterCircularBufferIds writer_cbs = {pass_through_cb, math_out_cb};
+    const FinalReducerReaderCircularBufferIds final_reducer_reader_cbs = {math_in0_cb, math_in1_cb};
+    const FinalReducerWriterCircularBufferIds final_reducer_writer_cbs = {math_out_cb};
+    const LineStartReaderCircularBufferIds line_start_reader_cbs = {pass_through_cb};
+    const LineStartWriterCircularBufferIds line_start_writer_cbs = {pass_through_cb};
+    const LineEndReaderCircularBufferIds line_end_reader_cbs = {math_in0_cb, math_in1_cb};
+    const LineEndWriterCircularBufferIds line_end_writer_cbs = {math_out_cb};
+
     const size_t page_size = get_page_size(input_tensor);
-    TT_FATAL(!foreward_direction_remote_output_tensor.has_value() && page_size == get_page_size(foreward_direction_remote_output_tensor.value()), "reduce scatter doesn't support page size mismatches between tensors. The input tensor and intermediate tensors mismatch with pages sizes of {} and {} respectively", page_size, get_page_size(foreward_direction_remote_output_tensor.value()));
-    TT_FATAL(!backward_direction_remote_output_tensor.has_value() && page_size == get_page_size(backward_direction_remote_output_tensor.value()), "reduce scatter doesn't support page size mismatches between tensors. The input tensor and intermediate tensors mismatch with pages sizes of {} and {} respectively", page_size, get_page_size(backward_direction_remote_output_tensor.value()));
-    TT_FATAL(page_size == get_page_size(input_tensor_from_remote), "reduce scatter doesn't support page size mismatches between tensors. The input tensor and input from remote tensor mismatch with pages sizes of {} and {} respectively", page_size, get_page_size(input_tensor_from_remote));
-    TT_FATAL(page_size == get_page_size(local_output_tensor), "reduce scatter doesn't support page size mismatches between tensors. The output tensor and local output tensor mismatch with pages sizes of {} and {} respectively", page_size, get_page_size(local_output_tensor));
+    Device* device = input_tensor.device();
+    size_t fabric_buffer_size_pages = fabric.get_edm_buffer_size_bytes() / get_page_size(input_tensor);
+    auto const& topology_config =
+        LineTopology(fabric.get_device_count(), fabric.get_index_of_device(input_tensor.device()));
 
-    //
-    auto drain_sync_core = CoreCoord(4,4);
-    std::optional<ttnn::ccl::SyncModeSpec> sync_details = ttnn::ccl::SyncModeSpec {
-        1, // num_devices
-        drain_sync_core,
-        {CreateSemaphore(program, {drain_sync_core}, 0)},
-        // {CreateGlobalSemaphore(input_tensor.device(), {drain_sync_core}, 0)},
-        {topology_config.line_size() * num_links}
+    ProgramTensorsBundle all_tensors = {
+        ProgramTensorsBundle::build_handle(input_tensor),
+        {},
+
+        ProgramTensorsBundle::build_handle(local_output_tensor),
+        {},
+
+        {ProgramTensorsBundle::build_handle(input_tensor_from_remote_forward_direction), ProgramTensorsBundle::build_handle(input_tensor_from_remote_backward_direction)},
+        {},
+
+        {ProgramTensorsBundle::build_handle(foreward_direction_remote_output_tensor), ProgramTensorsBundle::build_handle(backward_direction_remote_output_tensor)},
+        {},
+
+        {ProgramTensorsBundle::build_handle(partial_output_tensor_to_forward_direction), ProgramTensorsBundle::build_handle(partial_output_tensor_to_backward_direction)},
+        {}
+
     };
 
-    // Worker Cores:
-    auto const& worker_core_range = select_worker_cores(topology, num_links);
-    auto const& worker_cores = corerange_to_cores(worker_core_range, std::nullopt, true);
+    validate_tensors(all_tensors, topology_config);
+    auto const& worker_cores = select_worker_cores(topology, num_links);
 
-    size_t fabric_buffer_size_pages = fabric.get_edm_buffer_size_bytes() / get_page_size(input_tensor);
+    bool do_dynamic_fabric_bringup_and_teardown = true;
+    auto drain_sync_core = CoreCoord(7, 7);
+    if (do_dynamic_fabric_bringup_and_teardown) {
+        add_final_output_sync_for_safe_fabric_teardown(
+            all_tensors, device, program, drain_sync_core, worker_cores.final_reducers.num_cores());
+    }
 
+    // Circular Buffer Creation
+    size_t const cb_page_size = page_size + sizeof(tt::fabric::PacketHeader);
     auto cb_handles = create_worker_circular_buffers(
         program,
-        worker_core_range,
+        worker_cores.all_worker_cores,
         fabric_buffer_size_pages,
         // TODO: Move packet headers to side buffer and don't force it through
         page_size + sizeof(tt::fabric::PacketHeader));
 
-    auto [reader_kernel_id, math_kernel_id, writer_kernel_id] = build_line_reduce_scatter_worker_ct(
-        program,
-        std::vector<const Tensor*>{&input_tensor, &input_tensor_from_remote},
-        cb_handles,
-        local_output_tensor,
-        foreward_direction_remote_output_tensor.has_value() ? foreward_direction_remote_output_tensor.value() : backward_direction_remote_output_tensor.value(),
-        worker_core_range,
-        reduce_op);
+    auto kernel_ids =
+        build_line_reduce_scatter_worker_ct(program, all_tensors, cb_handles, worker_cores.all_worker_cores, reduce_op);
 
-    auto const local_input_tensor_worker_slices = split_tensor_slices_across_workers_page_aligned(topology_config.line_size(), num_links, input_tensor, dim);
-    auto const local_output_tensor_worker_slices = split_tensor_slices_across_workers_page_aligned(topology_config.line_size(), num_links, local_output_tensor, dim);
-    auto const remote_output_tensor_worker_slices = split_tensor_slices_across_workers_page_aligned(topology_config.line_size(), num_links, remote_output_tensor, dim);
-    auto const input_from_remote_tensor_worker_slices = split_tensor_slices_across_workers_page_aligned(topology_config.line_size(), num_links, input_tensor_from_remote, dim);
+    bool is_end_of_line = topology_config.is_at_end_of_line();
 
-    auto const [input_tensor_forward_direction_command_slices_per_worker, input_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(local_input_tensor_worker_slices, topology_config);
-    auto const [from_remote_input_tensor_forward_direction_command_slices_per_worker, from_remote_input_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(input_from_remote_tensor_worker_slices, topology_config);
-    auto const [local_output_tensor_forward_direction_command_slices_per_worker, local_output_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(local_output_tensor_worker_slices, topology_config);
-    auto const [remote_output_tensor_forward_direction_command_slices_per_worker, remote_output_tensor_backward_direction_command_slices_per_worker] = split_worker_slices_by_direction(remote_output_tensor_worker_slices, topology_config);
-    // TODO: Populate the command sequences for each reader/writer kernel
-    TT_FATAL(worker_cores.size() % 2 == 0, "Internal error: Reduce scatter worker cores must be an even count for line topology");
-    const size_t num_workers_per_direction = worker_cores.size() / 2;
-    constexpr size_t distance_to_neighbour = 1;
-    for (size_t i = 0; i < num_workers_per_direction; ++i) {
-        // Reader kernel command setup
-        auto const &forward_direction_core = worker_cores.at(i);
-        auto const &backward_direction_core = worker_cores.at(i + num_workers_per_direction);
-        std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections = topology_config.is_last_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD) ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::FORWARD)) : std::nullopt;
-        std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections = topology_config.is_last_device_in_line(ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD) ? std::make_optional<ttnn::ccl::SenderWorkerAdapterSpec>(fabric.uniquely_connect_worker(device, ttnn::ccl::EdmLineFabricOpInterface::Direction::BACKWARD)) : std::nullopt;
-        auto const& local_input_reader_forward_commands_slices = input_tensor_forward_direction_command_slices_per_worker.at(i);
-        auto const& local_input_reader_backward_commands_slices = input_tensor_backward_direction_command_slices_per_worker.at(i);
-        auto const& from_remote_input_reader_forward_commands_slices = from_remote_input_tensor_forward_direction_command_slices_per_worker.at(i);
-        auto const& from_remote_input_reader_backward_commands_slices = from_remote_input_tensor_backward_direction_command_slices_per_worker.at(i);
-
-        // forward direction (reader)
-        generate_multi_command_stream_kernel_rt_args(
+    const size_t pages_per_cb_packet = fabric.get_edm_buffer_size_bytes() / cb_page_size;
+    if (is_end_of_line) {
+        create_worker_runtime_args_end_of_line(
             program,
-            reader_kernel_id,
-            {cb_handles.reader_to_writer_shortcut_cb, cb_handles.reader_to_math_operand0_cb, cb_handles.reader_to_math_operand1_cb},
-            {&input_tensor, &input_tensor_from_remote},
             device,
-            page_size,                // TODO: get from tensors
-            {forward_direction_core},
-            fabric_buffer_size_pages, // TODO: get from fabric
-            std::vector<std::vector<ttnn::ccl::v2::TensorSlice>>{local_input_reader_forward_commands, from_remote_input_reader_forward_commands},
-            ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
-
-            forward_fabric_connections,
-            std::nullopt,
-            std::nullopt, // edm_termination_infos -> we need to just make this a command that the op will execute
-            ttnn::ccl::cmd::UnicastCommandDestArgs{distance_to_neighbour}
-        );
-        // backward direction (reader)
-        generate_multi_command_stream_kernel_rt_args(
+            fabric,
+            all_tensors,
+            kernel_ids,
+            topology_config,
+            worker_cores.partial_reducers[LineDirection::FORWARD],
+            worker_cores.partial_reducers[LineDirection::BACKWARD],
+            line_start_reader_cbs,
+            line_start_writer_cbs,
+            line_end_reader_cbs,
+            line_end_writer_cbs,
+            pages_per_cb_packet,
+            page_size,
+            dim);
+        create_worker_runtime_args_for_inactive_workers(program, device, all_tensors, kernel_ids, worker_cores.final_reducers);
+    } else {
+        create_worker_runtime_args_not_end_of_line(
             program,
-            reader_kernel_id,
-            {cb_handles.reader_to_writer_shortcut_cb, cb_handles.reader_to_math_operand0_cb, cb_handles.reader_to_math_operand1_cb},
-            {&input_tensor, &input_tensor_from_remote},
+            all_tensors,
             device,
-            page_size,                // TODO: get from tensors
-            worker_cores[i + num_workers_per_direction],
-            fabric_buffer_size_pages, // TODO: get from fabric
-            {local_input_reader_backward_commands, from_remote_input_reader_backward_commands},
-            ttnn::ccl::cmd::CclCommandCode::STREAM_TENSOR_TO_CB, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
-
-            std::nullopt,
-            backward_fabric_connections,
-            std::nullopt, // edm_termination_infos -> we need to just make this a command that the op will execute
-
-            ttnn::ccl::cmd::UnicastCommandDestArgs{distance_to_neighbour}
-        );
-
-        auto const& writer_forward_commands = local_output_tensor_forward_direction_commands.at(i);
-        auto const& writer_backward_commands = local_output_tensor_backward_direction_commands.at(i);
-        generate_multi_command_stream_kernel_rt_args(
-            program,
-            writer_kernel_id,
-            {cb_handles.reader_to_writer_shortcut_cb, cb_handles},
-            {&local_output_tensor, &foreward_direction_remote_output_tensor.value()},
-            device,
-            page_size,                // TODO: get from tensors
-            worker_core_range,
-            fabric_buffer_size_pages, // TODO: get from fabric
-    std::vector<std::vector<ttnn::ccl::v2::TensorSlice>> const& command_tensor_slices,
-    ttnn::ccl::cmd::CclCommandCode command_type, // TODAY REQURED TO BE SAME - FUTURE - wrapped with above
-    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& forward_fabric_connections,
-    std::optional<ttnn::ccl::SenderWorkerAdapterSpec> const& backward_fabric_connections,
-    std::optional<std::vector<ttnn::ccl::edm_termination_info_t>> const& edm_termination_infos,
-    std::vector<ttnn::ccl::cmd::CclCommandDestArgs> const& dest_args
-)
-
-        // Writer kernel command setup
+            dim,
+            fabric,
+            worker_cores.partial_reducers,
+            worker_cores.final_reducers,
+            kernel_ids,
+            reader_cbs,
+            writer_cbs,
+            final_reducer_reader_cbs,
+            final_reducer_writer_cbs,
+            pages_per_cb_packet,
+            math_out_cb,
+            topology_config,
+            cb_page_size);
     }
 
-
     // Synchronous mode kernel invocation
-    if (sync_details.has_value()) {
-        ttnn::ccl::worker_detail::build_sync_kernels(device, program, sync_details.value(), true, fabric);
+    std::optional<ttnn::ccl::SyncModeSpec> sync_details;
+    if (do_dynamic_fabric_bringup_and_teardown) {
+        sync_details = ttnn::ccl::SyncModeSpec{
+            1,  // num_devices
+            drain_sync_core,
+            {CreateSemaphore(program, {drain_sync_core}, 0)},
+            // {CreateGlobalSemaphore(input_tensor.device(), {drain_sync_core}, 0)},
+            {topology_config.line_size() * num_links}};
+
+        build_sync_kernels(device, program, sync_details.value(), true, fabric);
     }
 
     // Non persistent fabric mode kernel build
     fabric.build_kernels();
 
     auto override_runtime_arguments_callback =
-        [topology_config, reader_kernel_id, writer_kernel_id, worker_cores](
-        const void* operation,
-        Program& program,
-        const std::vector<Tensor>& input_tensors,
-        const std::vector<std::optional<const Tensor>>& optional_input_tensors,
-        const std::vector<Tensor>& output_tensors) {
-
+        [topology_config, kernel_ids, worker_cores](
+            const void* operation,
+            Program& program,
+            const std::vector<Tensor>& input_tensors,
+            const std::vector<std::optional<const Tensor>>& optional_input_tensors,
+            const std::vector<Tensor>& output_tensors) {
             // TODO: DOUBLE CHECK ME
 
             const auto& input = input_tensors.at(0);
             const auto& output = output_tensors.at(0);
-            auto &worker_reader_runtime_args_by_core = GetRuntimeArgs(program, reader_kernel_id);
-            auto &worker_writer_runtime_args_by_core = GetRuntimeArgs(program, writer_kernel_id);
-            for (uint32_t i = 0; i < worker_cores.size(); ++i) {
-                auto core = worker_cores.at(i);
-                auto& worker_receiver_runtime_args = worker_reader_runtime_args_by_core[core.x][core.y];
-                worker_receiver_runtime_args.at(0) = input.buffer()->address();
-                worker_receiver_runtime_args.at(1) = optional_input_tensors.at(0).value().buffer()->address();
+            auto& worker_reader_runtime_args_by_core = GetRuntimeArgs(program, kernel_ids.reader);
+            auto& worker_writer_runtime_args_by_core = GetRuntimeArgs(program, kernel_ids.writer);
+            // for (uint32_t i = 0; i < worker_cores.size(); ++i) {
+            //     auto core = worker_cores.at(i);
+            //     auto& worker_receiver_runtime_args = worker_reader_runtime_args_by_core[core.x][core.y];
+            //     worker_receiver_runtime_args.at(0) = input.buffer()->address();
+            //     worker_receiver_runtime_args.at(1) = optional_input_tensors.at(0).value().buffer()->address();
 
-                auto& worker_sender_runtime_args = worker_writer_runtime_args_by_core[core.x][core.y];
-                worker_sender_runtime_args.at(0) = output.buffer()->address();
-                worker_sender_runtime_args.at(1) = optional_input_tensors.at(1).value().buffer()->address();
-            }
-
-
-    };
-
+            //     auto& worker_sender_runtime_args = worker_writer_runtime_args_by_core[core.x][core.y];
+            //     worker_sender_runtime_args.at(0) = output.buffer()->address();
+            //     worker_sender_runtime_args.at(1) = optional_input_tensors.at(1).value().buffer()->address();
+            // }
+        };
 
     return {.program = std::move(program), .override_runtime_arguments_callback = override_runtime_arguments_callback};
 }
 
-
-// size_t resolve_num_links(std::optional<size_t> num_links_preferred, ttnn::ccl::EdmLineFabricOpInterface const& fabric) {
-//     size_t num_links = fabric.get_num_links();
-//     if (num_links_preferred.has_value()) {
-//         if (num_links_preferred.value() > fabric.get_num_links()) {
-//             log_warning(tt::LogOp, "In reduce_scatter_async, requested number of links of {}, which is greater than the number available of {}", num_links_preferred.value(), num_links);
-//         } else {
-//             num_links = num_links_preferred.value();
-//         }
-//     }
-//     return num_links;
-// }
-
 operation::ProgramWithCallbacks build_reduce_scatter_async_program(
-    const Tensor& input_tensor,
-    const Tensor& input_tensor_from_remote,
-    const Tensor& local_output_tensor,
-    std::optional<std::reference_wrapper<Tensor>> const &foreward_direction_remote_output_tensor,
-    std::optional<std::reference_wrapper<Tensor>> const &backward_direction_remote_output_tensor,
+    Tensor& input_tensor,
+    Tensor& local_output_tensor,
+    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
+    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
+    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
+    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
+    std::optional<Tensor> &foreward_direction_remote_output_tensor,
+    std::optional<Tensor> &backward_direction_remote_output_tensor,
     ttnn::operations::binary::BinaryOpType reduce_op,
     const uint32_t dim,
     const uint32_t line_size,
     const uint32_t line_index,
     ttnn::ccl::Topology topology,
     std::optional<size_t> num_links_preferred) {
-
     auto program = tt::tt_metal::Program();
 
-    Device *device = input_tensor.device();
+    Device* device = input_tensor.device();
 
     // We only build the local chip's part of the fabric
     std::optional<Device*> forward_device = std::nullopt;
     std::optional<Device*> backward_device = std::nullopt;
-    auto line_fabric = ttnn::ccl::EdmLineFabricOpInterface (
-        device,
-        forward_device,
-        backward_device,
-        &program,
-        num_links_preferred.value_or(line_size));
+    auto line_fabric = ttnn::ccl::EdmLineFabricOpInterface(
+        device, forward_device, backward_device, &program, num_links_preferred.value_or(line_size));
 
     // const auto num_links = resolve_num_links(num_links_preferred, line_fabric);
 
@@ -709,15 +1533,17 @@ operation::ProgramWithCallbacks build_reduce_scatter_async_program(
         program,
         line_fabric,
         input_tensor,
-        input_tensor_from_remote,
         local_output_tensor,
+        input_tensor_from_remote_forward_direction,
+        input_tensor_from_remote_backward_direction,
+        partial_output_tensor_to_forward_direction,
+        partial_output_tensor_to_backward_direction,
         foreward_direction_remote_output_tensor,
         backward_direction_remote_output_tensor,
         reduce_op,
         dim,
         line_fabric.get_num_links(),
         ttnn::ccl::Topology::Linear);
-
 }
 
-} // namespace ttnn::experimental::ccl::reduce_scatter_detail
+}  // namespace ttnn::experimental::ccl::reduce_scatter_detail

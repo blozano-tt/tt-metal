@@ -492,13 +492,13 @@ size_t generate_ccl_core_descriptor_info_command_args(
             auto const& last_noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(last_core_descriptor.value().second);
             auto const& current_noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second);
             requires_update_to_args = (last_noc_xy.x != current_noc_xy.x) || (last_noc_xy.y != current_noc_xy.y);
-        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second)) {
-            auto const& last_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(last_core_descriptor.value().second);
-            auto const& current_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second);
-            requires_update_to_args = (last_rectangle.corner_x != current_rectangle.corner_x) ||
-                                      (last_rectangle.corner_y != current_rectangle.corner_y) ||
-                                      (last_rectangle.width != current_rectangle.width) ||
-                                      (last_rectangle.height != current_rectangle.height);
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast>(current_core_descriptor.second)) {
+            auto const& last_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast>(last_core_descriptor.value().second);
+            auto const& current_rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast>(current_core_descriptor.second);
+            requires_update_to_args = (last_rectangle.noc0_start_x != current_rectangle.noc0_start_x) ||
+                                      (last_rectangle.noc0_start_y != current_rectangle.noc0_start_y) ||
+                                      (last_rectangle.noc0_end_x != current_rectangle.noc0_end_x) ||
+                                      (last_rectangle.noc0_end_y != current_rectangle.noc0_end_y);
         }
     }
     if (requires_update_to_args) {
@@ -512,8 +512,8 @@ size_t generate_ccl_core_descriptor_info_command_args(
             auto const& noc_xy = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY>(current_core_descriptor.second);
             hdr.inline_value1 = noc_xy.x;
             hdr.inline_value2 = noc_xy.y;
-        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second)) {
-            auto const& rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle>(current_core_descriptor.second);
+        } else if (std::holds_alternative<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast>(current_core_descriptor.second)) {
+            auto const& rectangle = std::get<ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast>(current_core_descriptor.second);
             args_out.push_back(rectangle.to_uint32());
         }
         log_trace(tt::LogOp, "\theader.code={}, .inline_val0={}, .inline_val1={}, .inline_val2={}",
@@ -666,12 +666,13 @@ void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSli
 KernelHandle generate_multi_command_stream_kernel_ct_args(
     Program& program,
     std::vector<size_t> const& cb_indices, // TODO: move to RT arg
-    std::vector<const Tensor*> const& tensors,
+    std::vector<Tensor*> const& tensors,
     CoreRangeSet const& worker_core_range,
     DataMovementConfig datamovement_kernel_config,
     const size_t num_command_streams
 ) {
     TT_FATAL(num_command_streams > 0 && num_command_streams <= 2, "Invalid number of command streams: {}. Must be 1 or 2", num_command_streams);
+    std::ranges::for_each(tensors, [](auto const& t) { TT_FATAL(t != nullptr, "Null tensor passed to generate_multi_command_stream_kernel_ct_args"); });
     if (tensors[0]->is_sharded()) {
         datamovement_kernel_config.defines["TENSOR0_SHARDED_MEM_LAYOUT"] = "1";
     }
@@ -741,7 +742,7 @@ void generate_rt_args_from_low_level_host_ccl_commands(std::vector<ttnn::ccl::cm
 void generate_multi_input_command_stream_kernel_rt_args(
     Program& program,
     KernelHandle kernel_id,
-    std::vector<const Tensor*> const& tensors,
+    std::vector<Tensor*> const& tensors,
     std::vector<size_t> const& page_sizes,
     Device* device,
     uint32_t num_pages_per_edm_buffer, // TODO: get from fabric

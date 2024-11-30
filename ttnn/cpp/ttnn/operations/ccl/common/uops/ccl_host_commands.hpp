@@ -61,6 +61,15 @@ namespace uops {
     size_t dest_noc0_x,
     size_t dest_noc0_y,
     UnicastCommandDestArgs const& unicast_args);
+[[nodiscard]] CclHostLowLevelWorkerCommand fabric_unicast_semaphore_inc_mcast(
+    CclCommandAddrSemaphoreId const& semaphore_dest_args,
+    CclCommandAtomicInc const& increment_args,
+    CclCommandCoreDescriptorTypeMcast const& dest_mcast_spec,
+    UnicastCommandDestArgs const& unicast_args);
+[[nodiscard]] CclHostLowLevelWorkerCommand local_chip_semaphore_inc_mcast(
+    CclCommandAddrSemaphoreId const& semaphore_dest_args,
+    CclCommandAtomicInc const& increment_args,
+    CclCommandCoreDescriptorTypeMcast const& dest_mcast_spec);
 [[nodiscard]] CclHostLowLevelWorkerCommand fabric_unicast_absolute_address_semaphore_inc(
     CclCommandAddrAbsoluteAddress const& address_dest_args,
     CclCommandAtomicInc const& increment_args,

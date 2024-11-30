@@ -273,7 +273,7 @@ struct core_descriptor_info_t {
     // ttnn::ccl::cmd::CclCommandCoreDescriptorType core_desc_type = ttnn::ccl::cmd::CclCommandCoreDescriptorType::ADDRGEN;
     union {
         ttnn::ccl::cmd::CclCommandCoreDescriptorTypeNocXY noc_unicast;
-        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeRectangle noc_multicast;
+        ttnn::ccl::cmd::CclCommandCoreDescriptorTypeMcast noc_multicast;
     } core_desc_args;
 };
 template <typename Addrgen>
