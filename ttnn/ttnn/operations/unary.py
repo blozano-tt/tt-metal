@@ -175,6 +175,31 @@ for unary_function in TTNN_ELTWISE_UNARY_CPP_FUNCTIONS:
     register_ttnn_cpp_unary_function(unary_function)
 
 
+def _golden_function_batch_norm_2d(
+    input_tensor,
+    *args,
+    eps=1e-05,
+    momentum=0.1,
+    running_mean=None,
+    running_var=None,
+    weight=None,
+    bias=None,
+    training=False,
+    **kwargs,
+):
+    import torch
+
+    mean = input_tensor.mean(dim=(0, 2, 3), keepdim=True)
+    var = input_tensor.var(dim=(0, 2, 3), keepdim=True)
+    padding_h = input_tensor.shape[2] - var.shape[2]
+    padding_w = input_tensor.shape[3] - var.shape[3]
+    padded_tensor = torch.nn.functional.pad(var, (0, padding_w, 0, padding_h))
+    return padded_tensor
+
+
+ttnn.attach_golden_function(ttnn.batch_norm_2d, golden_function=_golden_function_batch_norm_2d)
+
+
 def _golden_function_asin(input_tensor_a, *args, device, **kwargs):
     import torch
 

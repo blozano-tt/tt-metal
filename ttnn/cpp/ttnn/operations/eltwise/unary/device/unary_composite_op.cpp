@@ -22,6 +22,7 @@
 #include "ttnn/run_operation.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/operations/data_movement/bcast/bcast.hpp"
+#include "ttnn/operations/data_movement/permute/permute.hpp"
 
 namespace ttnn::operations::unary {
 
@@ -599,6 +600,20 @@ Tensor ExecuteUnaryCompositeClamp::invoke(
         output_memory_config);
 }
 
+inline Tensor mean_NHW(const Tensor& input_tensor, const MemoryConfig& output_mem_config) {
+    ttnn::SmallVector<int> dims = {2, 3};
+    Tensor mean_hw = ttnn::mean(input_tensor, dims, true);
+    ttnn::SmallVector<int64_t> permute_dims = {1, 2, 3, 0};
+    Tensor permute_mean_hw = ttnn::permute(mean_hw, permute_dims, output_mem_config);
+    dims = {3};
+    Tensor mean = ttnn::mean(permute_mean_hw, dims, true);
+    permute_dims = {3, 0, 1, 2};
+    mean = ttnn::permute(mean, permute_dims, output_mem_config);
+    mean_hw.deallocate();
+    permute_mean_hw.deallocate();
+    return mean;
+}
+
 Tensor ExecuteUnaryCompositeBatchNorm2d::invoke(
     const Tensor& input_tensor,
     const float eps,
@@ -610,7 +625,12 @@ Tensor ExecuteUnaryCompositeBatchNorm2d::invoke(
     const bool training,
     const std::optional<MemoryConfig>& output_mem_config) {
     auto output_memory_config = output_mem_config.value_or(input_tensor.memory_config());
-    return full_like(input_tensor, 1.0f);
+
+    // mean, var along NHW
+    Tensor mean = mean_NHW(input_tensor, output_memory_config);
+    Tensor mean_sq = mean_NHW(ttnn::square(input_tensor, output_memory_config), output_memory_config);
+    Tensor var = ttnn::subtract(mean_sq, ttnn::square(mean, output_memory_config), std::nullopt, output_mem_config);
+    return var;
 }
 
 // hardtanh
