@@ -128,7 +128,7 @@ struct WorkerCoreBundle {
 };
 
 struct ProgramTensorsBundle {
-    Tensor* input_tensor = nullptr;
+    Tensor const* input_tensor = nullptr;
     std::optional<TensorSyncSpec> input_tensor_sync;
     Tensor* local_output_tensor = nullptr;
     std::optional<TensorSyncSpec> local_output_sync;
@@ -140,6 +140,9 @@ struct ProgramTensorsBundle {
     std::array<TensorSyncSpec, 2> local_output_partial_sync;
 
     static Tensor* build_handle(Tensor &tensor) {
+        return &tensor;
+    }
+    static Tensor const* build_handle(Tensor const& tensor) {
         return &tensor;
     }
     static Tensor* build_handle(std::optional<Tensor> &tensor) {
@@ -378,7 +381,7 @@ ReduceScatterKernelHandles build_line_reduce_scatter_worker_ct(
         "ttnn/cpp/ttnn/operations/eltwise/binary/device/kernels/compute/eltwise_binary_kernel.cpp";
 
     // Generate the reader kernel
-    auto const input_tensor_ptrs = {all_tensors.input_tensor, all_tensors.input_tensor_from_remote[0] != nullptr ? all_tensors.input_tensor_from_remote[0] : all_tensors.input_tensor_from_remote[1]};
+    auto input_tensor_ptrs = std::vector<Tensor const*>{all_tensors.input_tensor, all_tensors.input_tensor_from_remote[0] != nullptr ? all_tensors.input_tensor_from_remote[0] : all_tensors.input_tensor_from_remote[1]};
     auto reader_kernel_id = generate_multi_command_stream_kernel_ct_args(
         program,
         // the CBs don't actuall matter for CT args - they will be removed as CT args in the near future
@@ -405,7 +408,7 @@ ReduceScatterKernelHandles build_line_reduce_scatter_worker_ct(
             .defines = eltwise_defines});
 
     // Generate the sender kernel
-    auto const output_tensor_ptrs = {all_tensors.remote_output[0] != nullptr ? all_tensors.remote_output[0] : all_tensors.remote_output[1], all_tensors.local_output_tensor};
+    auto const output_tensor_ptrs = std::vector<Tensor const*>{all_tensors.remote_output[0] != nullptr ? all_tensors.remote_output[0] : all_tensors.remote_output[1], all_tensors.local_output_tensor};
     auto sender_kernel_id = generate_multi_command_stream_kernel_ct_args(
         program,
         {cb_handles.reader_to_writer_shortcut_cb, cb_handles.math_to_writer_cb},
@@ -905,7 +908,7 @@ void populate_partial_reduce_rt_args(
             generate_multi_input_command_stream_kernel_rt_args(
                 program,
                 kernel_ids.reader,
-                {all_tensors.input_tensor, all_tensors.input_tensor_from_remote[line_direction]},
+                std::vector<Tensor const*>{all_tensors.input_tensor, all_tensors.input_tensor_from_remote[line_direction]},
                 {page_size, page_size},
                 device,
                 pages_per_cb_packet,  // TODO: get from fabric
@@ -918,7 +921,7 @@ void populate_partial_reduce_rt_args(
             generate_multi_input_command_stream_kernel_rt_args(
                 program,
                 kernel_ids.writer,
-                {all_tensors.remote_output[line_direction], all_tensors.local_output_partial[line_direction]},
+                std::vector<Tensor const*>{all_tensors.remote_output[line_direction], all_tensors.local_output_partial[line_direction]},
                 {page_size, page_size},
                 device,
                 pages_per_cb_packet,  // TODO: get from fabric
@@ -1097,8 +1100,7 @@ void create_worker_runtime_args_end_of_line(
             auto& out0_cmd_stream = worker_out0_cmd_stream[i];
 
             Tensor *output_tensor_ptr = nullptr;
-            std::vector<Tensor*> input_tensor_ptrs = {nullptr, nullptr};
-            ;
+            auto input_tensor_ptrs = std::vector<Tensor const*>{nullptr, nullptr};
             auto const& w_logical = reader_worker_cores[i];
             size_t num_math_pages = 0;
             if (is_start_of_line) {
@@ -1343,12 +1345,12 @@ void validate_tensors(ProgramTensorsBundle const& all_tensors, LineTopology topo
 operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric(
     Program& program,
     ttnn::ccl::EdmLineFabricOpInterface& fabric,
-    Tensor& input_tensor,
+    Tensor const& input_tensor,
     Tensor& local_output_tensor,
-    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
-    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
+    Tensor &input_tensor_from_remote_forward_direction,
+    Tensor &input_tensor_from_remote_backward_direction,
+    Tensor &partial_output_tensor_to_forward_direction,
+    Tensor &partial_output_tensor_to_backward_direction,
     std::optional<Tensor> &foreward_direction_remote_output_tensor,
     std::optional<Tensor> &backward_direction_remote_output_tensor,
     ttnn::operations::binary::BinaryOpType reduce_op,
@@ -1503,12 +1505,12 @@ operation::ProgramWithCallbacks reduce_scatter_async_on_instantiated_edm_fabric(
 }
 
 operation::ProgramWithCallbacks build_reduce_scatter_async_program(
-    Tensor& input_tensor,
+    Tensor const& input_tensor,
     Tensor& local_output_tensor,
-    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
-    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
+    Tensor &input_tensor_from_remote_forward_direction,
+    Tensor &input_tensor_from_remote_backward_direction,
+    Tensor &partial_output_tensor_to_forward_direction,
+    Tensor &partial_output_tensor_to_backward_direction,
     std::optional<Tensor> &foreward_direction_remote_output_tensor,
     std::optional<Tensor> &backward_direction_remote_output_tensor,
     ttnn::operations::binary::BinaryOpType reduce_op,

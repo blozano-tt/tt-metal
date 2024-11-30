@@ -666,7 +666,7 @@ void generate_ccl_cb_to_tensor_slice_sequence_commands(std::vector<v2::TensorSli
 KernelHandle generate_multi_command_stream_kernel_ct_args(
     Program& program,
     std::vector<size_t> const& cb_indices, // TODO: move to RT arg
-    std::vector<Tensor*> const& tensors,
+    std::vector<Tensor const*> const& tensors,
     CoreRangeSet const& worker_core_range,
     DataMovementConfig datamovement_kernel_config,
     const size_t num_command_streams
@@ -742,7 +742,7 @@ void generate_rt_args_from_low_level_host_ccl_commands(std::vector<ttnn::ccl::cm
 void generate_multi_input_command_stream_kernel_rt_args(
     Program& program,
     KernelHandle kernel_id,
-    std::vector<Tensor*> const& tensors,
+    std::vector<Tensor const*> const& tensors,
     std::vector<size_t> const& page_sizes,
     Device* device,
     uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
@@ -930,6 +930,42 @@ void generate_multi_command_stream_kernel_rt_args(
     }
     tt::tt_metal::SetRuntimeArgs(program, kernel_id, worker_core_range, rt_args);
 
+}
+
+
+void build_sync_kernels(
+    Device *device,
+    tt::tt_metal::Program& program,
+    ccl::SyncModeSpec const& sync_details,
+    bool terminate_fabric,
+    ccl::EdmLineFabricOpInterface& fabric_interface) {
+    auto const sync_kernel_id = CreateKernel(
+        program,
+        "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_wait_completion.cpp",
+        sync_details.core,
+        tt::tt_metal::ReaderDataMovementConfig({sync_details.num_signals, terminate_fabric}));
+
+    std::vector<uint32_t> rt_args;
+    rt_args.reserve(sync_details.num_signals * 2);
+    for (size_t i = 0; i < sync_details.num_signals; ++i) {
+        rt_args.push_back(sync_details.sem_ids[i]);
+        rt_args.push_back(sync_details.wait_counts[i]);
+    }
+
+    if (terminate_fabric) {
+        auto termination_infos = fabric_interface.generate_local_chip_fabric_termination_infos(device);
+        rt_args.push_back(termination_infos.size());
+        for (auto& info : termination_infos) {
+            if (info.distance != 0) {
+                continue;
+            }
+            rt_args.push_back(info.termination_addr);
+            rt_args.push_back(info.edm_noc_x);
+            rt_args.push_back(info.edm_noc_y);
+        }
+    }
+
+    tt::tt_metal::SetRuntimeArgs(program, sync_kernel_id, sync_details.core, rt_args);
 }
 
 std::vector<uint32_t> CCLWorkerArgBuilder::generate_sender_reader_kernel_rt_args(

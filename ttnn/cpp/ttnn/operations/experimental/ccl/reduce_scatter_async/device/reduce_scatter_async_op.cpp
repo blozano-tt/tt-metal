@@ -68,6 +68,12 @@ std::vector<ttnn::SimpleShape> ReduceScatter::compute_output_shapes(const std::v
 
 std::vector<Tensor> ReduceScatter::create_output_tensors(const std::vector<Tensor>& input_tensors) const {
     const auto& input_tensor = input_tensors.at(0);
+    // output tensors
+    // 0. final (real) output_tensor
+    // 1. input_tensor_from_remote_forward_direction (shape of input tensor)
+    // 2. input_tensor_from_remote_backward_direction (shape of input tensor)
+    // 3. partial_output_tensor_forward_direction (shape of output tensor)
+    // 4. partial_output_tensor_backward_direction (shape of output tensor)
 
     bool is_tile_layout = input_tensor.get_layout() == Layout::TILE;
     std::optional<tt::tt_metal::Tile> tile =
@@ -80,7 +86,7 @@ std::vector<Tensor> ReduceScatter::create_output_tensors(const std::vector<Tenso
             this->output_mem_config,
             tile
             );
-    Tensor temporary_input_from_remote_tensor = create_device_tensor(
+    Tensor temporary_input_from_remote_tensor_for_forward_direction = create_device_tensor(
         input_tensor.shape(),
         input_tensor.get_dtype(),
         input_tensor.get_layout(),
@@ -88,7 +94,23 @@ std::vector<Tensor> ReduceScatter::create_output_tensors(const std::vector<Tenso
         input_tensor.memory_config(),
         tile
     );
-    Tensor temporary_partial_output_tensor = create_device_tensor(
+    Tensor temporary_input_from_remote_tensor_for_backward_direction = create_device_tensor(
+        input_tensor.shape(),
+        input_tensor.get_dtype(),
+        input_tensor.get_layout(),
+        input_tensor.device(),
+        input_tensor.memory_config(),
+        tile
+    );
+    Tensor temporary_partial_output_tensor_for_forward_direction = create_device_tensor(
+        this->compute_output_shapes(input_tensors).at(0),
+        input_tensor.get_dtype(),
+        input_tensor.get_layout(),
+        input_tensor.device(),
+        this->output_mem_config,
+        tile
+    );
+    Tensor temporary_partial_output_tensor_for_backward_direction = create_device_tensor(
         this->compute_output_shapes(input_tensors).at(0),
         input_tensor.get_dtype(),
         input_tensor.get_layout(),
@@ -97,41 +119,50 @@ std::vector<Tensor> ReduceScatter::create_output_tensors(const std::vector<Tenso
         tile
     );
 
-    return {real_output_tensor, temporary_input_from_remote_tensor, temporary_partial_output_tensor};
+    return {
+        real_output_tensor,
+        temporary_input_from_remote_tensor_for_forward_direction,
+        temporary_input_from_remote_tensor_for_backward_direction,
+        temporary_partial_output_tensor_for_forward_direction,
+        temporary_partial_output_tensor_for_backward_direction};
 }
 
 operation::ProgramWithCallbacks ReduceScatter::create_program(
     const std::vector<Tensor>& input_tensors, std::vector<Tensor>& output_tensors) const {
 
+    std::optional<Tensor> foreward_direction_remote_output_tensor = std::nullopt;
+    std::optional<Tensor> backward_direction_remote_output_tensor = std::nullopt;
     return ccl::reduce_scatter_detail::build_reduce_scatter_async_program(
-    input_tensors.at(0),
-    Tensor& local_output_tensor,
-    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
-    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
-    std::optional<Tensor> &foreward_direction_remote_output_tensor,
-    std::optional<Tensor> &backward_direction_remote_output_tensor,
-    ttnn::operations::binary::BinaryOpType reduce_op,
-    const uint32_t dim,
-    const uint32_t line_size,
-    const uint32_t line_index,
-    ttnn::ccl::Topology topology,
-    std::optional<size_t> num_links_preferred)
-
-    return ccl::reduce_scatter_detail::build_reduce_scatter_async_program(
-        input_tensors.at(0),
-        output_tensors.at(0),
-        output_tensors.at(1),
-        output_tensors.at(2),
-        this->foreward_output_tensors.has_value() ? this->foreward_output_tensors.value().at(1) : std::optional<Tensor>(std::nullopt),
-        this->backward_output_tensors.has_value() ? this->backward_output_tensors.value().at(1) : std::optional<Tensor>(std::nullopt),
+        input_tensors.at(0), // true input_tensor
+        output_tensors.at(0), // final output_tensor
+        output_tensors.at(1), // input_tensor_from_remote_forward_direction
+        output_tensors.at(2), // input_tensor_from_remote_backward_direction
+        output_tensors.at(3), // partial_output_tensor_forward_direction
+        output_tensors.at(4), // partial_output_tensor_backward_direction
+        foreward_direction_remote_output_tensor,
+        backward_direction_remote_output_tensor,// this->remote_tensors_container,
+        // std::optional<Tensor> &foreward_direction_remote_output_tensor,
+        // std::optional<Tensor> &backward_direction_remote_output_tensor,
         this->binary_op_type,
         this->scatter_dim,
         this->ring_size,
         this->ring_index,
         this->topology,
         this->num_links_preferred);
+
+    // return ccl::reduce_scatter_detail::build_reduce_scatter_async_program(
+    //     input_tensors.at(0),
+    //     output_tensors.at(0),
+    //     output_tensors.at(1),
+    //     output_tensors.at(2),
+    //     this->foreward_output_tensors.has_value() ? this->foreward_output_tensors.value().at(1) : std::optional<Tensor>(std::nullopt),
+    //     this->backward_output_tensors.has_value() ? this->backward_output_tensors.value().at(1) : std::optional<Tensor>(std::nullopt),
+    //     this->binary_op_type,
+    //     this->scatter_dim,
+    //     this->ring_size,
+    //     this->ring_index,
+    //     this->topology,
+    //     this->num_links_preferred);
 
 
 }
@@ -181,7 +212,7 @@ Tensor reduce_scatter(
 
     std::vector<Tensor> output_tensors = {Tensor(operation::get_workers_for_op_output({input_tensor}))};
     operation::launch_op(
-        [binary_op_type, scatter_dim, num_links, output_mem_config, ccl_topology, devices, num_links_preferred](
+        [binary_op_type, scatter_dim, num_links, output_mem_config, ccl_topology, devices, num_links_preferred, output_tensors](
             const std::vector<Tensor>& input_tensors,
             const std::vector<std::optional<const Tensor>>& optional_input_tensors,
             const std::vector<std::optional<Tensor>>& optional_output_tensors) mutable -> std::vector<Tensor> {

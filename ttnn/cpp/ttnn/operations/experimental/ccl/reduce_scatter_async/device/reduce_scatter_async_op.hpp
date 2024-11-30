@@ -20,6 +20,7 @@ struct ReduceScatter {
     const std::optional<chip_id_t> sender_device_id;
     const MemoryConfig output_mem_config;
     const ttnn::ccl::Topology topology;
+    // const
     std::optional<std::vector<Tensor>> foreward_output_tensors;
     std::optional<std::vector<Tensor>> backward_output_tensors;
     std::optional<size_t> num_links_preferred;
@@ -35,12 +36,12 @@ struct ReduceScatter {
 namespace ccl {
 namespace reduce_scatter_detail {
 operation::ProgramWithCallbacks build_reduce_scatter_async_program(
-    Tensor& input_tensor,
-    Tensor& local_output_tensor,
-    std::optional<Tensor> &input_tensor_from_remote_forward_direction,
-    std::optional<Tensor> &input_tensor_from_remote_backward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_forward_direction,
-    std::optional<Tensor> &partial_output_tensor_to_backward_direction,
+    Tensor const& input_tensor,
+    Tensor &local_output_tensor,
+    Tensor &input_tensor_from_remote_forward_direction,
+    Tensor &input_tensor_from_remote_backward_direction,
+    Tensor &partial_output_tensor_to_forward_direction,
+    Tensor &partial_output_tensor_to_backward_direction,
     std::optional<Tensor> &foreward_direction_remote_output_tensor,
     std::optional<Tensor> &backward_direction_remote_output_tensor,
     ttnn::operations::binary::BinaryOpType reduce_op,

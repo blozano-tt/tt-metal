@@ -49,7 +49,7 @@ void generate_ccl_command_stream_to_kernel_args(std::vector<ttnn::ccl::cmd::CclH
 void generate_multi_input_command_stream_kernel_rt_args(
     Program& program,
     KernelHandle kernel_id,
-    std::vector<Tensor*> const& tensors,
+    std::vector<Tensor const*> const& tensors,
     std::vector<size_t> const& page_sizes,
     Device* device,
     uint32_t num_pages_per_edm_buffer, // TODO: get from fabric
@@ -81,7 +81,7 @@ void generate_multi_command_stream_kernel_rt_args(
 KernelHandle generate_multi_command_stream_kernel_ct_args(
     Program& program,
     std::vector<size_t> const& cb_indices,
-    std::vector<Tensor*> const& tensors,
+    std::vector<Tensor const*> const& tensors,
     CoreRangeSet const& worker_core_range,
     DataMovementConfig datamovement_kernel_config,
     const size_t num_command_streams = 2
